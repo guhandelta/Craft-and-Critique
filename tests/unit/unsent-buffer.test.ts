@@ -26,7 +26,7 @@ function createMemoryStorage(): StorageLike {
 }
 
 const makeOp = (id: string, width = 400): Operation => ({
-  schemaVersion: 2,
+  schemaVersion: 3,
   id,
   type: "resize-instance",
   instanceId: DEFAULT_INSTANCE_ID,

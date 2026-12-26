@@ -9,8 +9,10 @@ import {
   signSessionToken,
   verifySessionToken,
 } from "./lib/auth";
-import { SEEDED_MEMBERS } from "./lib/permissions";
+import { canPublishPackages, SEEDED_MEMBERS } from "./lib/permissions";
+import { isShareToken } from "./lib/share";
 export { BoardRoom } from "./room";
+export { ComponentRegistry } from "./registry";
 
 type RoomNamespace = {
   idFromName(name: string): unknown;
@@ -21,9 +23,15 @@ type WorkerEnv = {
   AUTH0_DOMAIN?: string;
   AUTH0_AUDIENCE?: string;
 };
-type WorkerContext = { exports: { BoardRoom: RoomNamespace } };
+type WorkerContext = {
+  exports: {
+    BoardRoom: RoomNamespace;
+    ComponentRegistry: RoomNamespace;
+  };
+};
 
 const BOARD_ID_PATTERN = /^[a-zA-Z0-9_-]{1,80}$/;
+const REGISTRY_ROOM_NAME = "global-component-registry";
 
 function parseBoardPath(pathname: string): { boardId: string; subpath: string } | null {
   if (!pathname.startsWith("/api/boards/")) return null;
@@ -41,6 +49,14 @@ function noStoreJson(data: unknown, status = 200, extraHeaders?: Record<string, 
       ...extraHeaders,
     },
   });
+}
+
+function stripCraftHeaders(source: Headers): Headers {
+  const headers = new Headers(source);
+  for (const key of [...headers.keys()]) {
+    if (key.toLowerCase().startsWith("x-craft-")) headers.delete(key);
+  }
+  return headers;
 }
 
 async function handleAuthRoute(
@@ -122,12 +138,48 @@ export default {
       return handleAuthRoute(request, url, env);
     }
 
+    if (url.pathname === "/api/packages" || url.pathname.startsWith("/api/packages/")) {
+      const secret = resolveSigningSecret(env?.SESSION_SECRET, import.meta.env.DEV, url.hostname);
+      if (!secret) {
+        return noStoreJson({ error: "Auth0 board access is not configured" }, 401);
+      }
+      const token = extractAuthToken(request);
+      const user = await verifySessionToken(token, secret);
+      const shareParam = url.searchParams.get("share");
+
+      if (request.method === "POST") {
+        if (!user) return noStoreJson({ error: "Authentication required" }, 401);
+        const member = SEEDED_MEMBERS.find((entry) => entry.userId === user.id);
+        if (!member || !canPublishPackages(member.role)) {
+          return noStoreJson(
+            { error: "Only owners and editors can publish packages", code: "FORBIDDEN" },
+            403,
+          );
+        }
+      } else if (!user && !isShareToken(shareParam)) {
+        return noStoreJson({ error: "Authentication required" }, 401);
+      }
+
+      const headers = stripCraftHeaders(request.headers);
+      if (user) {
+        headers.set("x-craft-user-id", user.id);
+        headers.set("x-craft-user-name", user.name);
+        headers.set("x-craft-user-email", user.email);
+        headers.set("x-craft-workspace-id", user.workspaceId);
+      }
+      const registry = ctx.exports.ComponentRegistry;
+      return registry.get(registry.idFromName(REGISTRY_ROOM_NAME)).fetch(new Request(request, { headers }));
+    }
+
     const parsed = parseBoardPath(url.pathname);
     if (parsed) {
       if (!BOARD_ID_PATTERN.test(parsed.boardId)) {
         return noStoreJson({ error: "Invalid board ID" }, 400);
       }
-      if (!["", "/snapshot", "/operations", "/members"].includes(parsed.subpath)) {
+      const validSubpath =
+        ["", "/snapshot", "/operations", "/members", "/share-links"].includes(parsed.subpath) ||
+        /^\/share-links\/[a-zA-Z0-9_-]{1,80}$/.test(parsed.subpath);
+      if (!validSubpath) {
         return noStoreJson({ error: "Not found" }, 404);
       }
       const secret = resolveSigningSecret(env?.SESSION_SECRET, import.meta.env.DEV, url.hostname);
@@ -136,17 +188,19 @@ export default {
       }
       const token = extractAuthToken(request);
       const user = await verifySessionToken(token, secret);
-      if (!user) {
+      const shareParam = url.searchParams.get("share");
+
+      const headers = stripCraftHeaders(request.headers);
+      if (user) {
+        headers.set("x-craft-user-id", user.id);
+        headers.set("x-craft-user-name", user.name);
+        headers.set("x-craft-user-email", user.email);
+        headers.set("x-craft-workspace-id", user.workspaceId);
+      } else if (isShareToken(shareParam)) {
+        headers.set("x-craft-share-token", shareParam);
+      } else {
         return noStoreJson({ error: "Authentication required" }, 401);
       }
-      const headers = new Headers(request.headers);
-      for (const key of [...headers.keys()]) {
-        if (key.toLowerCase().startsWith("x-craft-")) headers.delete(key);
-      }
-      headers.set("x-craft-user-id", user.id);
-      headers.set("x-craft-user-name", user.name);
-      headers.set("x-craft-user-email", user.email);
-      headers.set("x-craft-workspace-id", user.workspaceId);
       headers.set("x-craft-board-id", parsed.boardId);
 
       const forwarded = new Request(request, { headers });

@@ -29,18 +29,24 @@ export const SEEDED_MEMBERS: WorkspaceMember[] = [
 ];
 
 export type OperationType =
+  | "add-instance"
+  | "upgrade-instance"
+  | "remove-instance"
   | "move-instance"
   | "resize-instance"
   | "set-token"
   | "add-pin"
   | "reply-pin"
   | "resolve-pin"
+  | "reattach-pin"
+  | "record-findings"
   | "reset";
 
 const COMMENTER_OPS: ReadonlySet<OperationType> = new Set([
   "add-pin",
   "reply-pin",
   "resolve-pin",
+  "reattach-pin",
 ]);
 
 export function isBoardRole(value: unknown): value is BoardRole {
@@ -68,6 +74,14 @@ export function canCommentOnBoard(role: BoardRole | null): boolean {
 
 export function canManageMembers(role: BoardRole | null): boolean {
   return role === "owner";
+}
+
+export function canPublishPackages(role: BoardRole | null): boolean {
+  return role === "owner" || role === "editor";
+}
+
+export function canCreateShareLinks(role: BoardRole | null): boolean {
+  return role === "owner" || role === "editor";
 }
 
 export function canPerformOperation(

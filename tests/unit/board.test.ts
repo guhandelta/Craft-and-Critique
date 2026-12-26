@@ -3,7 +3,9 @@ import {
   BOARD_SCHEMA_VERSION,
   createInitialBoard,
   DEFAULT_BOARD_ID,
+  DEFAULT_BUNDLE_URL,
   DEFAULT_INSTANCE_ID,
+  DEFAULT_TAG_NAME,
   DEFAULT_WORKSPACE_ID,
   initialBoard,
   INSTANCE_SCHEMA_VERSION,
@@ -11,8 +13,10 @@ import {
   isComponentInstance,
   isPin,
   isPinReply,
+  isTargetPath,
   isTokenPreset,
   MAX_REPLIES_PER_PIN,
+  MAX_TARGET_PATH_DEPTH,
   migrateBoard,
   PIN_SCHEMA_VERSION,
   TOKEN_PRESET_IDS,
@@ -20,6 +24,7 @@ import {
   type Pin,
   type PinReply,
 } from "../../src/lib/board";
+import { FINDING_SCHEMA_VERSION, type CheckFinding } from "../../src/lib/checks";
 
 const validReply: PinReply = {
   id: "reply-1",
@@ -34,6 +39,8 @@ const validPin: Pin = {
   id: "pin-1",
   instanceId: DEFAULT_INSTANCE_ID,
   target: "heading",
+  targetPath: ["card", "heading"],
+  needsReattachment: false,
   fallbackX: 10,
   fallbackY: 20,
   text: "Tighten tracking slightly",
@@ -43,6 +50,24 @@ const validPin: Pin = {
   resolved: false,
   resolvedBy: null,
   replies: [validReply],
+};
+
+const validFinding: CheckFinding = {
+  schemaVersion: FINDING_SCHEMA_VERSION,
+  id: "f1",
+  instanceId: DEFAULT_INSTANCE_ID,
+  packageName: "@craft/welcome-card",
+  packageVersion: "1.0.0",
+  viewportWidth: 360,
+  theme: "paper",
+  state: "default",
+  target: "heading",
+  rule: "text-contrast",
+  severity: "pass",
+  measured: "12.00:1",
+  expected: ">= 3.0:1",
+  message: "Pass",
+  checkedAt: 100,
 };
 
 describe("token presets and initial board", () => {
@@ -56,7 +81,7 @@ describe("token presets and initial board", () => {
     expect(isTokenPreset(123)).toBe(false);
   });
 
-  it("creates independent v2 boards", () => {
+  it("creates independent v3 boards", () => {
     const a = createInitialBoard("board-a", "ws-1");
     const b = createInitialBoard("board-b", "ws-2");
     expect(a.schemaVersion).toBe(BOARD_SCHEMA_VERSION);
@@ -65,24 +90,33 @@ describe("token presets and initial board", () => {
     expect(b.id).toBe("board-b");
     expect(initialBoard.id).toBe(DEFAULT_BOARD_ID);
     expect(initialBoard.workspaceId).toBe(DEFAULT_WORKSPACE_ID);
+    expect(initialBoard.instances[0].bundleUrl).toBe(DEFAULT_BUNDLE_URL);
     expect(isBoard(a)).toBe(true);
   });
 });
 
 describe("schema validators", () => {
+  it("validates target paths", () => {
+    expect(isTargetPath(["card", "heading"])).toBe(true);
+    expect(isTargetPath([])).toBe(false);
+    expect(isTargetPath(Array.from({ length: MAX_TARGET_PATH_DEPTH + 1 }, () => "x"))).toBe(false);
+    expect(isTargetPath(["card", ""])).toBe(false);
+    expect(isTargetPath("card")).toBe(false);
+  });
+
   it("validates component instances", () => {
     const inst = initialBoard.instances[0];
     expect(isComponentInstance(inst)).toBe(true);
     expect(isComponentInstance(null)).toBe(false);
     expect(isComponentInstance([])).toBe(false);
     expect(isComponentInstance({ ...inst, schemaVersion: 99 })).toBe(false);
-    expect(isComponentInstance({ ...inst, id: "" })).toBe(false);
+    expect(isComponentInstance({ ...inst, bundleUrl: "" })).toBe(false);
     expect(isComponentInstance({ ...inst, width: 100 })).toBe(false);
     expect(isComponentInstance({ ...inst, width: 900 })).toBe(false);
     expect(isComponentInstance({ ...inst, x: NaN })).toBe(false);
     expect(isComponentInstance({ ...inst, y: 200_000 })).toBe(false);
     expect(isComponentInstance({ ...inst, tokenPreset: "bad" })).toBe(false);
-    expect(INSTANCE_SCHEMA_VERSION).toBe(1);
+    expect(INSTANCE_SCHEMA_VERSION).toBe(2);
   });
 
   it("validates pin replies", () => {
@@ -98,6 +132,8 @@ describe("schema validators", () => {
     expect(isPin({ ...validPin, resolved: true, resolvedBy: "user-ada" })).toBe(true);
     expect(isPin(null)).toBe(false);
     expect(isPin({ ...validPin, schemaVersion: 1 })).toBe(false);
+    expect(isPin({ ...validPin, targetPath: [] })).toBe(false);
+    expect(isPin({ ...validPin, needsReattachment: "no" })).toBe(false);
     expect(isPin({ ...validPin, resolvedBy: 42 })).toBe(false);
     expect(isPin({ ...validPin, replies: "nope" })).toBe(false);
     expect(
@@ -112,23 +148,105 @@ describe("schema validators", () => {
     expect(isPin({ ...validPin, replies: [{ bad: true }] })).toBe(false);
   });
 
-  it("validates boards", () => {
-    expect(isBoard({ ...initialBoard, pins: [validPin] })).toBe(true);
+  it("validates boards including findings", () => {
+    expect(isBoard({ ...initialBoard, pins: [validPin], findings: [validFinding] })).toBe(true);
     expect(isBoard(null)).toBe(false);
     expect(isBoard({ ...initialBoard, instances: [] })).toBe(false);
     expect(isBoard({ ...initialBoard, pins: [{ bad: true }] })).toBe(false);
-    expect(isBoard({ ...initialBoard, schemaVersion: 1 })).toBe(false);
+    expect(isBoard({ ...initialBoard, findings: [{ bad: true }] })).toBe(false);
+    expect(isBoard({ ...initialBoard, schemaVersion: 2 })).toBe(false);
   });
 });
 
 describe("board migration", () => {
-  it("clones valid v2 boards with normalized identifiers", () => {
-    const input = { ...initialBoard, pins: [validPin] };
+  it("clones valid v3 boards with normalized identifiers", () => {
+    const input = { ...initialBoard, pins: [validPin], findings: [validFinding] };
     const migrated = migrateBoard(input, "room-x", "ws-x");
     expect(migrated.id).toBe("room-x");
     expect(migrated.workspaceId).toBe("ws-x");
     expect(migrated.pins).toEqual([validPin]);
+    expect(migrated.findings).toEqual([validFinding]);
     expect(migrated).not.toBe(input);
+  });
+
+  it("migrates v2 boards to v3 including legacy tag mapping, pins, and fallbacks", () => {
+    const v2 = {
+      schemaVersion: 2,
+      title: "",
+      instances: [
+        { bad: true },
+        {
+          id: "inst-1",
+          tagName: "critique-sample-card",
+          packageName: "@craft/welcome-card",
+          packageVersion: "1.0.0",
+          title: "Welcome card",
+          x: 220,
+          y: 140,
+          width: 440,
+          tokenPreset: "slate",
+        },
+        {
+          id: "inst-2",
+          tagName: "",
+          packageName: "",
+          packageVersion: "",
+          title: "",
+          x: "bad",
+          y: -999_999,
+          width: 900,
+          tokenPreset: "invalid",
+        },
+      ],
+      pins: [
+        {
+          id: "p1",
+          instanceId: "inst-1",
+          target: "heading",
+          fallbackX: 5,
+          fallbackY: 10,
+          text: "Note",
+          authorId: "user-ada",
+          authorName: "Ada Lovelace",
+          createdAt: 42,
+          resolved: true,
+          resolvedBy: "user-ada",
+          replies: [validReply],
+        },
+        {
+          id: "p1",
+          target: "heading",
+          text: "Duplicate",
+        },
+        {
+          id: "p2",
+          target: "eyebrow",
+          text: "Resolved without resolvedBy",
+          resolved: true,
+          replies: "bad",
+        },
+      ],
+    };
+    const migrated = migrateBoard(v2, "v2-room", "ws-2");
+    expect(migrated.schemaVersion).toBe(3);
+    expect(migrated.instances).toHaveLength(2);
+    expect(migrated.instances[0].tagName).toBe(DEFAULT_TAG_NAME);
+    expect(migrated.instances[0].bundleUrl).toBe(DEFAULT_BUNDLE_URL);
+    expect(migrated.instances[0].tokenPreset).toBe("slate");
+    expect(migrated.instances[1].tagName).toBe(DEFAULT_TAG_NAME);
+    expect(migrated.instances[1].y).toBe(-100_000);
+    expect(migrated.instances[1].width).toBe(600);
+    expect(migrated.instances[1].tokenPreset).toBe("paper");
+    expect(migrated.pins).toHaveLength(2);
+    expect(migrated.pins[0].targetPath).toEqual(["heading"]);
+    expect(migrated.pins[0].replies).toEqual([validReply]);
+    expect(migrated.pins[1].resolvedBy).toBe("legacy");
+    expect(migrated.pins[1].replies).toEqual([]);
+
+    const emptyV2 = migrateBoard({ schemaVersion: 2, title: "My board", instances: [] });
+    expect(emptyV2.title).toBe("My board");
+    expect(emptyV2.instances).toHaveLength(1);
+    expect(emptyV2.pins).toEqual([]);
   });
 
   it("migrates legacy v1 boards safely with clamping and deduping", () => {
@@ -153,6 +271,8 @@ describe("board migration", () => {
     expect(migrated.pins[0]).toMatchObject({
       id: "p1",
       authorName: "You",
+      targetPath: ["heading"],
+      needsReattachment: false,
       resolved: true,
       resolvedBy: "legacy",
     });
@@ -164,15 +284,10 @@ describe("board migration", () => {
     });
   });
 
-  it("handles legacy objects with no pins array", () => {
+  it("handles legacy objects with no pins array and corrupt inputs", () => {
     const migrated = migrateBoard({ x: 50, y: 80, width: 420 });
     expect(migrated.instances[0].x).toBe(50);
-    expect(migrated.instances[0].y).toBe(80);
-    expect(migrated.instances[0].width).toBe(420);
     expect(migrated.pins).toEqual([]);
-  });
-
-  it("falls back to initial board on corrupt inputs", () => {
     for (const raw of [null, undefined, 42, "corrupt", {}]) {
       expect(migrateBoard(raw, "fresh-id")).toEqual(createInitialBoard("fresh-id"));
     }

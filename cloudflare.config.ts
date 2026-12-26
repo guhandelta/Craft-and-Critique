@@ -6,7 +6,10 @@ export default defineConfig({
     entrypoint: "./src/worker.ts",
     compatibilityDate: "2026-12-20",
     compatibilityFlags: ["nodejs_compat"],
-    exports: { BoardRoom: exports.durableObject({ storage: "sqlite" }) },
+    exports: {
+      BoardRoom: exports.durableObject({ storage: "sqlite" }),
+      ComponentRegistry: exports.durableObject({ storage: "sqlite" }),
+    },
     observability: {
       enabled: true,
       traces: { enabled: true },

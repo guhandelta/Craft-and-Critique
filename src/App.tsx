@@ -1,8 +1,9 @@
-import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import type { AuthUser } from "./lib/auth";
 import {
   createInitialBoard,
   DEFAULT_BOARD_ID,
+  INSTANCE_SCHEMA_VERSION,
   MAX_INSTANCE_WIDTH,
   MIN_INSTANCE_WIDTH,
   OPERATION_SCHEMA_VERSION,
@@ -14,11 +15,36 @@ import {
   type TokenPresetId,
 } from "./lib/board";
 import {
+  evaluateAccessibleName,
+  evaluateHorizontalOverflow,
+  evaluateKeyboardFocus,
+  evaluateTextContrast,
+  evaluateTokenDeviation,
+  type CheckContext,
+  type CheckFinding,
+} from "./lib/checks";
+import {
+  boardToArtboard,
+  computePinAnchor,
+  screenRectToBoardRect,
+  screenToBoard,
+  type CanvasTransform,
+  type Rect,
+} from "./lib/coordinates";
+import {
+  collectShadowTargets,
+  findTargetInShadowTree,
+  resolveTargetFromComposedPath,
+  type InspectableNode,
+} from "./lib/inspector";
+import {
   BOARD_ROLES,
   canCommentOnBoard,
+  canCreateShareLinks,
   canEditBoard,
   canManageMembers,
   canPerformOperation,
+  canPublishPackages,
   type BoardRole,
   type MemberSummary,
 } from "./lib/permissions";
@@ -31,6 +57,14 @@ import {
   type PresenceEntry,
 } from "./lib/presence";
 import { applyOperation, applyReplay, type Operation, type RoomMessage } from "./lib/protocol";
+import {
+  isImmutableBundleUrl,
+  SAMPLE_REJECTED_PUBLISH_MANIFEST,
+  SAMPLE_VALID_PUBLISH_MANIFEST,
+  type PublicationReport,
+  type RegistryPackage,
+} from "./lib/registry";
+import { isShareToken } from "./lib/share";
 import {
   clearUnsentOps,
   enqueueUnsentOp,
@@ -47,8 +81,11 @@ type AuthMeResponse = {
   devAuthEnabled: boolean;
   seededUsers?: SeededUserOption[];
 };
+type SelectedTarget = { instanceId: string; target: string; path: string[] };
 
 const DRAG_SEND_INTERVAL_MS = 50;
+const BOARD_ID_PATTERN = /^[a-zA-Z0-9_-]{1,80}$/;
+const loadedBundles = new Map<string, Promise<void>>();
 
 function safeLocalStorage(): Storage | null {
   try {
@@ -58,8 +95,154 @@ function safeLocalStorage(): Storage | null {
   }
 }
 
+async function loadApprovedBundle(bundleUrl: string, shareToken: string | null): Promise<void> {
+  if (!isImmutableBundleUrl(bundleUrl)) {
+    throw new Error("Blocked non-immutable or unapproved bundle URL");
+  }
+  const cacheKey = bundleUrl;
+  const existing = loadedBundles.get(cacheKey);
+  if (existing) return existing;
+  const importUrl = shareToken
+    ? `${bundleUrl}?share=${encodeURIComponent(shareToken)}`
+    : bundleUrl;
+  const task = import(/* @vite-ignore */ importUrl).then(() => undefined);
+  loadedBundles.set(cacheKey, task);
+  try {
+    await task;
+  } catch (err) {
+    loadedBundles.delete(cacheKey);
+    throw err;
+  }
+}
+
+function resolveEffectiveBackground(el: Element): string {
+  let node: Node | null = el;
+  while (node) {
+    if (node instanceof Element) {
+      const bg = getComputedStyle(node).backgroundColor;
+      if (bg && bg !== "rgba(0, 0, 0, 0)" && bg !== "transparent") return bg;
+    }
+    if (node instanceof ShadowRoot) {
+      node = node.host;
+    } else {
+      node = node.parentNode;
+    }
+  }
+  return "rgb(255, 255, 255)";
+}
+
+function hasFocusRuleInRoot(root: ShadowRoot | null): boolean {
+  if (!root) return false;
+  try {
+    for (const sheet of root.adoptedStyleSheets ?? []) {
+      for (const rule of sheet.cssRules) {
+        if (rule.cssText.includes(":focus-visible") || rule.cssText.includes(":focus")) {
+          return true;
+        }
+      }
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+function ArtboardComponentHost(props: {
+  instance: ComponentInstance;
+  shareToken: string | null;
+  onMounted: (el: HTMLElement | null) => void;
+}) {
+  let container!: HTMLDivElement;
+  const [error, setError] = createSignal<string | null>(null);
+  const [loading, setLoading] = createSignal(true);
+  let activeEl: HTMLElement | null = null;
+  let mountedKey = "";
+
+  const applyTokens = (el: HTMLElement | null, preset: TokenPresetId) => {
+    if (!el) return;
+    const vars = TOKEN_THEMES[preset].vars;
+    for (const [k, v] of Object.entries(vars)) el.style.setProperty(k, v);
+  };
+
+  const bundleKey = createMemo(
+    () => `${props.instance.tagName}|${props.instance.bundleUrl}|${props.shareToken ?? ""}`,
+  );
+
+  createEffect(bundleKey, (key) => {
+    if (mountedKey === key && activeEl && activeEl.isConnected) {
+      applyTokens(activeEl, props.instance.tokenPreset);
+      return;
+    }
+    const [tag, url, share] = key.split("|");
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+
+    void loadApprovedBundle(url, share || null)
+      .then(() => {
+        if (cancelled || !container) return;
+        if (mountedKey === key && activeEl && activeEl.isConnected) {
+          applyTokens(activeEl, props.instance.tokenPreset);
+          setLoading(false);
+          return;
+        }
+        const el = document.createElement(tag);
+        el.style.display = "block";
+        el.style.containerType = "inline-size";
+        applyTokens(el, props.instance.tokenPreset);
+        container.replaceChildren(el);
+        activeEl = el;
+        mountedKey = key;
+        props.onMounted(el);
+        setLoading(false);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setError(err instanceof Error ? err.message : "Failed to load component bundle");
+        setLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  createEffect(
+    () => props.instance.tokenPreset,
+    (preset) => {
+      applyTokens(activeEl, preset);
+    },
+  );
+
+  onSettled(() => () => {
+    activeEl = null;
+    mountedKey = "";
+    props.onMounted(null);
+  });
+
+  return (
+    <div class="artboard-host">
+      <Show when={loading() && !error()}>
+        <div class="bundle-loading">Loading v{props.instance.packageVersion}…</div>
+      </Show>
+      <Show when={error()}>
+        {(msg) => (
+          <div class="bundle-error" role="alert">
+            <strong>Component failed to load</strong>
+            <small>{msg()}</small>
+          </div>
+        )}
+      </Show>
+      <div ref={container} class="artboard-mount" />
+    </div>
+  );
+}
+
 export default function App() {
-  const boardId = DEFAULT_BOARD_ID;
+  const [boardId, setBoardId] = createSignal(DEFAULT_BOARD_ID);
+  const [shareToken, setShareToken] = createSignal<string | null>(null);
+  const [shareError, setShareError] = createSignal<string | null>(null);
+  const [lastShare, setLastShare] = createSignal<{ id: string; url: string } | null>(null);
 
   const [authLoaded, setAuthLoaded] = createSignal(false);
   const [devAuthEnabled, setDevAuthEnabled] = createSignal(false);
@@ -69,27 +252,59 @@ export default function App() {
   const [members, setMembers] = createSignal<MemberSummary[]>([]);
   const [showMembers, setShowMembers] = createSignal(false);
 
-  const [board, setBoard] = createSignal<Board>(createInitialBoard(boardId));
+  const [board, setBoard] = createSignal<Board>(createInitialBoard(DEFAULT_BOARD_ID));
   const [revision, setRevision] = createSignal(0);
   const [zoom, setZoom] = createSignal(1);
+  const [panX, setPanX] = createSignal(0);
+  const [panY, setPanY] = createSignal(0);
   const [review, setReview] = createSignal(false);
   const [connected, setConnected] = createSignal(false);
   const [unsentCount, setUnsentCount] = createSignal(0);
 
-  const [selected, setSelected] = createSignal<{ instanceId: string; target: string } | null>(null);
+  const [rightTab, setRightTab] = createSignal<"critique" | "checks">("critique");
+  const [showComponents, setShowComponents] = createSignal(false);
+  const [packages, setPackages] = createSignal<RegistryPackage[]>([]);
+  const [manifestDraft, setManifestDraft] = createSignal(
+    JSON.stringify(SAMPLE_VALID_PUBLISH_MANIFEST, null, 2),
+  );
+  const [publishReport, setPublishReport] = createSignal<PublicationReport | null>(null);
+  const [publishStatus, setPublishStatus] = createSignal<string | null>(null);
+
+  const [selected, setSelected] = createSignal<SelectedTarget | null>(null);
+  const [selectedInstanceId, setSelectedInstanceId] = createSignal<string | null>(null);
+  const [reattachingPinId, setReattachingPinId] = createSignal<string | null>(null);
   const [draft, setDraft] = createSignal("");
   const [replyDrafts, setReplyDrafts] = createSignal<Record<string, string>>({});
   const [peers, setPeers] = createSignal<Record<string, PresenceEntry>>({});
   const [toast, setToast] = createSignal<string | null>(null);
+  const [overlayTick, setOverlayTick] = createSignal(0);
 
+  // Plain JS mirrors to avoid async signal flush races in SolidJS v2.
+  let currentBoardId = DEFAULT_BOARD_ID;
+  let currentShareToken: string | null = null;
   let currentUser: AuthUser | null = null;
   let currentRole: BoardRole | null = null;
-  let currentBoard: Board = createInitialBoard(boardId);
+  let currentBoard: Board = createInitialBoard(DEFAULT_BOARD_ID);
   let currentRevision = 0;
   let currentPeers: Record<string, PresenceEntry> = {};
-  let currentSelected: { instanceId: string; target: string } | null = null;
+  let currentSelected: SelectedTarget | null = null;
+  let currentSelectedInstanceId: string | null = null;
   let currentReview = false;
+  let currentZoom = 1;
+  let currentPanX = 0;
+  let currentPanY = 0;
+  let currentReattachingPinId: string | null = null;
 
+  const hostElements = new Map<string, HTMLElement>();
+
+  const writeBoardId = (next: string) => {
+    currentBoardId = next;
+    setBoardId(next);
+  };
+  const writeShareToken = (next: string | null) => {
+    currentShareToken = next;
+    setShareToken(next);
+  };
   const writeUser = (next: AuthUser | null) => {
     currentUser = next;
     setUser(next);
@@ -101,6 +316,7 @@ export default function App() {
   const writeBoard = (next: Board) => {
     currentBoard = next;
     setBoard(next);
+    scheduleOverlayMeasure();
   };
   const writeRevision = (next: number) => {
     currentRevision = next;
@@ -110,19 +326,41 @@ export default function App() {
     currentPeers = next;
     setPeers(next);
   };
-  const writeSelected = (next: { instanceId: string; target: string } | null) => {
+  const writeSelected = (next: SelectedTarget | null) => {
     currentSelected = next;
     setSelected(next);
+    if (next) {
+      currentSelectedInstanceId = next.instanceId;
+      setSelectedInstanceId(next.instanceId);
+    }
+    bumpOverlay();
   };
   const writeReview = (next: boolean) => {
     currentReview = next;
     setReview(next);
+  };
+  const writeZoom = (next: number) => {
+    currentZoom = next;
+    setZoom(next);
+    scheduleOverlayMeasure();
+  };
+  const writePan = (x: number, y: number) => {
+    currentPanX = x;
+    currentPanY = y;
+    setPanX(x);
+    setPanY(y);
+    scheduleOverlayMeasure();
+  };
+  const writeReattaching = (pinId: string | null) => {
+    currentReattachingPinId = pinId;
+    setReattachingPinId(pinId);
   };
 
   let socket: WebSocket | undefined;
   let reconnectTimer: number | undefined;
   let expiryTimer: number | undefined;
   let toastTimer: number | undefined;
+  let resizeObserver: ResizeObserver | undefined;
   let retry = 0;
   let disposed = false;
   let hasConnectedOnce = false;
@@ -131,6 +369,8 @@ export default function App() {
   let lastPresenceAt = 0;
   let lastPointer = { x: 0, y: 0 };
   let lastDragSentAt = 0;
+  let spaceHeld = false;
+  let panning: { startX: number; startY: number; originX: number; originY: number } | null = null;
   let dragging: {
     instanceId: string;
     startX: number;
@@ -142,20 +382,88 @@ export default function App() {
     moved: boolean;
   } | null = null;
 
+  const bumpOverlay = () => {
+    setOverlayTick((n) => n + 1);
+  };
+
+  const scheduleOverlayMeasure = () => {
+    bumpOverlay();
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(bumpOverlay);
+    }
+  };
+
   const instanceIds = createMemo(() => board().instances.map((item) => item.id));
-  const activeInstance = createMemo<ComponentInstance | undefined>(() => board().instances[0]);
-  const canEdit = createMemo(() => !review() && canEditBoard(role()));
-  const canComment = createMemo(() => !review() && canCommentOnBoard(role()));
-  const isOwner = createMemo(() => !review() && canManageMembers(role()));
+  const activeInstance = createMemo<ComponentInstance | undefined>(() => {
+    const selId = selectedInstanceId();
+    const list = board().instances;
+    return list.find((item) => item.id === selId) ?? list[0];
+  });
+  const canEdit = createMemo(() => !review() && !shareToken() && canEditBoard(role()));
+  const canComment = createMemo(() => !review() && !shareToken() && canCommentOnBoard(role()));
+  const isOwner = createMemo(() => !review() && !shareToken() && canManageMembers(role()));
+  const canPublish = createMemo(() => !review() && !shareToken() && canPublishPackages(role()));
+  const canShare = createMemo(() => !review() && !shareToken() && canCreateShareLinks(role()));
+
+  const getTransform = (): CanvasTransform => {
+    const rect = stage?.getBoundingClientRect();
+    return {
+      panX: currentPanX,
+      panY: currentPanY,
+      zoom: currentZoom,
+      scrollLeft: stage?.scrollLeft ?? 0,
+      scrollTop: stage?.scrollTop ?? 0,
+      viewportLeft: rect?.left ?? 0,
+      viewportTop: rect?.top ?? 0,
+    };
+  };
+
+  const pinAnchors = createMemo(() => {
+    overlayTick();
+    const t = getTransform();
+    const current = board();
+    return current.pins.map((pin) => {
+      const inst = current.instances.find((item) => item.id === pin.instanceId);
+      const host = inst ? hostElements.get(inst.id) : undefined;
+      const targetEl =
+        host && !pin.needsReattachment
+          ? findTargetInShadowTree(host as unknown as InspectableNode, pin.target, pin.targetPath)
+          : null;
+      const rect = targetEl?.getBoundingClientRect?.() ?? null;
+      const anchor = computePinAnchor(
+        rect,
+        { x: inst?.x ?? 0, y: inst?.y ?? 0 },
+        { x: pin.fallbackX, y: pin.fallbackY },
+        t,
+      );
+      return { pin, x: anchor.x, y: anchor.y, anchored: anchor.anchored };
+    });
+  });
+
+  const selectionBox = createMemo<Rect | null>(() => {
+    overlayTick();
+    const sel = selected();
+    if (!sel) return null;
+    const host = hostElements.get(sel.instanceId);
+    if (!host) return null;
+    const targetEl = findTargetInShadowTree(host as unknown as InspectableNode, sel.target, sel.path);
+    const rect = targetEl?.getBoundingClientRect?.();
+    if (!rect || rect.width === 0 || rect.height === 0) return null;
+    return screenRectToBoardRect(rect, getTransform());
+  });
 
   const showToast = (message: string) => {
     setToast(message);
     if (toastTimer !== undefined) window.clearTimeout(toastTimer);
-    toastTimer = window.setTimeout(() => setToast(null), 3200);
+    toastTimer = window.setTimeout(() => setToast(null), 3500);
   };
 
+  const apiQuery = () =>
+    currentShareToken ? `?share=${encodeURIComponent(currentShareToken)}` : "";
+
   const bufferKey = (targetUser: AuthUser | null = currentUser) => {
-    return targetUser ? unsentBufferKey(boardId, targetUser.id) : null;
+    if (!targetUser || currentShareToken) return null;
+    return unsentBufferKey(currentBoardId, targetUser.id);
   };
 
   const refreshUnsentCount = (targetUser: AuthUser | null = currentUser) => {
@@ -168,6 +476,7 @@ export default function App() {
     writeRevision(message.revision);
     writeRole(message.role);
     setMembers(message.members);
+    if (message.shareMode) writeReview(true);
     const nextPeers: Record<string, PresenceEntry> = {};
     for (const entry of message.presence) {
       if (entry.clientId !== clientId) nextPeers[entry.clientId] = entry;
@@ -194,10 +503,16 @@ export default function App() {
 
   const fetchSnapshot = async (): Promise<Extract<RoomMessage, { type: "snapshot" }> | null> => {
     try {
-      const response = await fetch(`/api/boards/${boardId}/snapshot`, { cache: "no-store" });
+      const response = await fetch(`/api/boards/${currentBoardId}/snapshot${apiQuery()}`, {
+        cache: "no-store",
+      });
       if (response.status === 401) {
-        writeUser(null);
-        writeRole(null);
+        if (currentShareToken) {
+          setShareError("This share link is invalid, expired, or has been revoked.");
+        } else {
+          writeUser(null);
+          writeRole(null);
+        }
         disconnectRoom();
         return null;
       }
@@ -210,9 +525,11 @@ export default function App() {
 
   const fetchReplay = async (sinceRevision: number): Promise<void> => {
     try {
-      const response = await fetch(`/api/boards/${boardId}/operations?since=${sinceRevision}`, {
-        cache: "no-store",
-      });
+      const sep = currentShareToken ? `&share=${encodeURIComponent(currentShareToken)}` : "";
+      const response = await fetch(
+        `/api/boards/${currentBoardId}/operations?since=${sinceRevision}${sep}`,
+        { cache: "no-store" },
+      );
       if (!response.ok) return;
       const data = (await response.json()) as Extract<RoomMessage, { type: "replay" }>;
       if (data.operations.length > 0) {
@@ -222,6 +539,17 @@ export default function App() {
       }
     } catch {
       /* offline during replay attempt */
+    }
+  };
+
+  const fetchPackages = async () => {
+    try {
+      const response = await fetch(`/api/packages${apiQuery()}`, { cache: "no-store" });
+      if (!response.ok) return;
+      const data = (await response.json()) as { packages: RegistryPackage[] };
+      setPackages(data.packages);
+    } catch {
+      /* ignore transient fetch failure */
     }
   };
 
@@ -247,11 +575,16 @@ export default function App() {
   };
 
   const connectRoom = async (expectedUser: AuthUser | null = currentUser) => {
-    if (disposed || !expectedUser || currentUser?.id !== expectedUser.id) return;
+    if (disposed || (!currentShareToken && (!expectedUser || currentUser?.id !== expectedUser.id))) {
+      return;
+    }
     disconnectRoom();
 
     const snap = await fetchSnapshot();
-    if (disposed || currentUser?.id !== expectedUser.id) return;
+    if (disposed) return;
+    if (!currentShareToken && (!expectedUser || currentUser?.id !== expectedUser.id)) return;
+    if (currentShareToken && !snap) return;
+
     const key = bufferKey(expectedUser);
     const pendingBeforeOpen = key ? loadUnsentOps(safeLocalStorage(), key) : [];
     setUnsentCount(pendingBeforeOpen.length);
@@ -267,10 +600,11 @@ export default function App() {
     }
 
     const since = currentRevision;
-    const url = new URL(`/api/boards/${boardId}`, location.href);
+    const url = new URL(`/api/boards/${currentBoardId}`, location.href);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
     url.searchParams.set("client", clientId);
     url.searchParams.set("since", String(since));
+    if (currentShareToken) url.searchParams.set("share", currentShareToken);
 
     const ws = new WebSocket(url);
     socket = ws;
@@ -349,7 +683,7 @@ export default function App() {
       if (socket !== ws) return;
       setConnected(false);
       writePeers({});
-      if (!disposed && currentUser) {
+      if (!disposed && (currentUser || currentShareToken)) {
         const delay = Math.min(10_000, 500 * 2 ** retry++) + Math.random() * 250;
         reconnectTimer = window.setTimeout(() => void connectRoom(currentUser), delay);
       }
@@ -365,6 +699,7 @@ export default function App() {
       writeUser(data.user);
       if (data.user) {
         await connectRoom(data.user);
+        void fetchPackages();
       }
     } catch {
       writeUser(null);
@@ -390,6 +725,7 @@ export default function App() {
       writeUser(data.user);
       refreshUnsentCount(data.user);
       await connectRoom(data.user);
+      void fetchPackages();
     } catch {
       showToast("Unable to reach authentication endpoint");
     }
@@ -401,21 +737,24 @@ export default function App() {
     if (key) clearUnsentOps(safeLocalStorage(), key);
     setUnsentCount(0);
     writeSelected(null);
+    writeReattaching(null);
     setShowMembers(false);
+    setShowComponents(false);
+    setLastShare(null);
     writeRole(null);
     setMembers([]);
     writeUser(null);
-    writeBoard(createInitialBoard(boardId));
+    writeBoard(createInitialBoard(currentBoardId));
     writeRevision(0);
     try {
       await fetch("/api/auth/logout", { method: "POST" });
     } catch {
-      /* ignore network failure during sign-out */
+      /* ignore */
     }
   };
 
   const dispatch = (op: Operation) => {
-    if (currentReview || !canPerformOperation(currentRole, op)) return;
+    if (currentReview || currentShareToken || !canPerformOperation(currentRole, op)) return;
     const key = bufferKey();
     if (key) {
       const next = enqueueUnsentOp(safeLocalStorage(), key, op);
@@ -445,17 +784,65 @@ export default function App() {
     );
   };
 
+  const onWindowPanMove = (event: PointerEvent) => {
+    if (!panning) return;
+    const dx = (event.clientX - panning.startX) / currentZoom;
+    const dy = (event.clientY - panning.startY) / currentZoom;
+    writePan(Math.round(panning.originX + dx), Math.round(panning.originY + dy));
+  };
+
+  const endPan = () => {
+    if (!panning) return;
+    panning = null;
+    window.removeEventListener("pointermove", onWindowPanMove);
+    window.removeEventListener("pointerup", endPan);
+    window.removeEventListener("pointercancel", endPan);
+  };
+
+  const onStagePointerDown = (event: PointerEvent) => {
+    if (!stage) return;
+    const wantsPan = (spaceHeld && event.button === 0) || event.button === 1;
+    if (!wantsPan) return;
+    const insideArtboard = event
+      .composedPath()
+      .some((node) => node instanceof HTMLElement && node.classList.contains("artboard"));
+    if (insideArtboard) return;
+    event.preventDefault();
+    panning = {
+      startX: event.clientX,
+      startY: event.clientY,
+      originX: currentPanX,
+      originY: currentPanY,
+    };
+    try {
+      stage.setPointerCapture(event.pointerId);
+    } catch {
+      /* synthetic pointer events may not allow capture */
+    }
+    window.addEventListener("pointermove", onWindowPanMove);
+    window.addEventListener("pointerup", endPan);
+    window.addEventListener("pointercancel", endPan);
+  };
+
   const onStagePointerMove = (event: PointerEvent) => {
     if (!stage) return;
-    const rect = stage.getBoundingClientRect();
-    const x = (event.clientX - rect.left + stage.scrollLeft) / zoom();
-    const y = (event.clientY - rect.top + stage.scrollTop) / zoom();
-    lastPointer = { x, y };
-    sendPresence(x, y, false);
+    if (panning) {
+      onWindowPanMove(event);
+      return;
+    }
+    const point = screenToBoard({ x: event.clientX, y: event.clientY }, getTransform());
+    lastPointer = point;
+    sendPresence(point.x, point.y, false);
+  };
+
+  const onStagePointerUp = () => {
+    endPan();
   };
 
   const startDrag = (instance: ComponentInstance, event: PointerEvent) => {
     if (!canEdit()) return;
+    currentSelectedInstanceId = instance.id;
+    setSelectedInstanceId(instance.id);
     dragging = {
       instanceId: instance.id,
       startX: event.clientX,
@@ -471,8 +858,8 @@ export default function App() {
 
   const moveDrag = (event: PointerEvent) => {
     if (!dragging) return;
-    const nextX = Math.round(dragging.left + (event.clientX - dragging.startX) / zoom());
-    const nextY = Math.round(dragging.top + (event.clientY - dragging.startY) / zoom());
+    const nextX = Math.round(dragging.left + (event.clientX - dragging.startX) / currentZoom);
+    const nextY = Math.round(dragging.top + (event.clientY - dragging.startY) / currentZoom);
     dragging.lastX = nextX;
     dragging.lastY = nextY;
     dragging.moved = true;
@@ -506,14 +893,33 @@ export default function App() {
     }
   };
 
-  const inspect = (instanceId: string, event: MouseEvent) => {
-    const target = event
-      .composedPath()
-      .find(
-        (node) => node instanceof HTMLElement && node.hasAttribute("data-critique-id"),
-      ) as HTMLElement | undefined;
-    if (!target?.dataset.critiqueId) return;
-    const next = { instanceId, target: target.dataset.critiqueId };
+  const inspect = (instance: ComponentInstance, event: MouseEvent) => {
+    const resolved = resolveTargetFromComposedPath(event.composedPath());
+    if (!resolved) return;
+
+    const reattachId = currentReattachingPinId;
+    if (reattachId && canComment()) {
+      const targetRect = resolved.element.getBoundingClientRect?.();
+      const boardPoint = targetRect
+        ? screenToBoard({ x: targetRect.left + targetRect.width, y: targetRect.top }, getTransform())
+        : lastPointer;
+      const local = boardToArtboard(boardPoint, { x: instance.x, y: instance.y });
+      dispatch({
+        schemaVersion: OPERATION_SCHEMA_VERSION,
+        id: crypto.randomUUID(),
+        type: "reattach-pin",
+        pinId: reattachId,
+        target: resolved.id,
+        targetPath: resolved.path,
+        fallbackX: Math.round(local.x),
+        fallbackY: Math.round(local.y),
+      });
+      writeReattaching(null);
+      showToast(`Pin reattached to #${resolved.id}`);
+      return;
+    }
+
+    const next: SelectedTarget = { instanceId: instance.id, target: resolved.id, path: resolved.path };
     writeSelected(next);
     sendPresence(lastPointer.x, lastPointer.y, true);
   };
@@ -543,17 +949,185 @@ export default function App() {
     });
   };
 
+  const placePackageOnBoard = (pkg: RegistryPackage) => {
+    if (!canEdit() || pkg.status !== "approved") return;
+    const count = currentBoard.instances.length;
+    const inst: ComponentInstance = {
+      schemaVersion: INSTANCE_SCHEMA_VERSION,
+      id: `inst-${crypto.randomUUID().slice(0, 8)}`,
+      tagName: pkg.tagName,
+      packageName: pkg.packageName,
+      packageVersion: pkg.version,
+      bundleUrl: pkg.bundleUrl,
+      integrity: pkg.integrity,
+      state: "default",
+      title: pkg.title,
+      x: 170 + count * 420,
+      y: 125,
+      width: 360,
+      tokenPreset: "paper",
+    };
+    dispatch({
+      schemaVersion: OPERATION_SCHEMA_VERSION,
+      id: crypto.randomUUID(),
+      type: "add-instance",
+      instance: inst,
+    });
+    currentSelectedInstanceId = inst.id;
+    setSelectedInstanceId(inst.id);
+    showToast(`Placed ${pkg.packageName}@${pkg.version}`);
+  };
+
+  const upgradeActiveInstance = (pkg: RegistryPackage) => {
+    const inst = activeInstance();
+    if (!inst || !canEdit() || pkg.status !== "approved") return;
+    dispatch({
+      schemaVersion: OPERATION_SCHEMA_VERSION,
+      id: crypto.randomUUID(),
+      type: "upgrade-instance",
+      instanceId: inst.id,
+      packageName: pkg.packageName,
+      packageVersion: pkg.version,
+      tagName: pkg.tagName,
+      bundleUrl: pkg.bundleUrl,
+      integrity: pkg.integrity,
+      presentCritiqueIds: pkg.critiqueIds,
+    });
+    showToast(`Upgraded ${inst.title} to v${pkg.version}`);
+  };
+
+  const publishManifest = async () => {
+    setPublishReport(null);
+    setPublishStatus(null);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(manifestDraft());
+    } catch {
+      setPublishStatus("Invalid JSON in manifest editor");
+      return;
+    }
+    try {
+      const response = await fetch("/api/packages", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ manifest: parsed }),
+      });
+      const data = (await response.json()) as {
+        package?: RegistryPackage;
+        error?: string;
+      };
+      if (data.package?.report) setPublishReport(data.package.report);
+      if (response.ok) {
+        setPublishStatus(`Approved & published ${data.package?.packageName}@${data.package?.version}`);
+        void fetchPackages();
+      } else {
+        setPublishStatus(data.error || `Rejected (${response.status})`);
+      }
+    } catch {
+      setPublishStatus("Network error while publishing package");
+    }
+  };
+
+  const runChecks = () => {
+    if (!canComment()) return;
+    const now = Date.now();
+    for (const inst of currentBoard.instances) {
+      const host = hostElements.get(inst.id);
+      if (!host) continue;
+      const targets = collectShadowTargets({ children: [host as unknown as InspectableNode] });
+      const findings: CheckFinding[] = [];
+      const baseCtx = (target: string, suffix: string): CheckContext => ({
+        id: `${inst.id}:${target}:${suffix}:${now}`,
+        instanceId: inst.id,
+        packageName: inst.packageName,
+        packageVersion: inst.packageVersion,
+        viewportWidth: inst.width,
+        theme: inst.tokenPreset,
+        state: inst.state,
+        target,
+        checkedAt: now,
+      });
+
+      const surfaceEl = host.shadowRoot?.querySelector(".surface") as HTMLElement | null;
+      if (surfaceEl) {
+        findings.push(
+          evaluateHorizontalOverflow(baseCtx("card", "overflow"), {
+            scrollWidth: surfaceEl.scrollWidth,
+            clientWidth: surfaceEl.clientWidth,
+          }),
+        );
+        findings.push(
+          evaluateTokenDeviation(baseCtx("card", "token"), {
+            actualSurface: getComputedStyle(surfaceEl).backgroundColor,
+            expectedSurface: TOKEN_THEMES[inst.tokenPreset].vars["--preview-surface"],
+          }),
+        );
+      }
+
+      const focusStyled = hasFocusRuleInRoot(host.shadowRoot);
+      for (const entry of targets) {
+        const el = entry.element as unknown as HTMLElement;
+        if (!(el instanceof HTMLElement)) continue;
+        const style = getComputedStyle(el);
+        const text = (el.textContent ?? "").trim();
+        if (text && ["h2", "p", "div", "span", "button"].includes(entry.tagName)) {
+          findings.push(
+            evaluateTextContrast(baseCtx(entry.id, "contrast"), {
+              fgColor: style.color,
+              bgColor: resolveEffectiveBackground(el),
+              fontSizePx: parseFloat(style.fontSize) || 14,
+              fontWeight: parseInt(style.fontWeight, 10) || 400,
+            }),
+          );
+        }
+        if (entry.tagName === "button") {
+          const ariaLabel = el.getAttribute("aria-label") ?? "";
+          findings.push(
+            evaluateAccessibleName(baseCtx(entry.id, "name"), {
+              tagName: el.tagName,
+              accessibleName: ariaLabel || text,
+            }),
+          );
+          findings.push(
+            evaluateKeyboardFocus(baseCtx(entry.id, "focus"), {
+              tabIndex: el.tabIndex,
+              disabled: (el as HTMLButtonElement).disabled ?? false,
+              outlineStyle: focusStyled ? "solid" : style.outlineStyle,
+              boxShadow: style.boxShadow,
+            }),
+          );
+        }
+      }
+
+      dispatch({
+        schemaVersion: OPERATION_SCHEMA_VERSION,
+        id: crypto.randomUUID(),
+        type: "record-findings",
+        instanceId: inst.id,
+        findings,
+      });
+    }
+    setRightTab("checks");
+    showToast("Checks completed and saved");
+  };
+
   const addPin = () => {
     const text = draft().trim();
     const sel = currentSelected;
     if (!text || !sel || !currentUser || !canComment()) return;
+    const inst = currentBoard.instances.find((item) => item.id === sel.instanceId);
+    const local = inst
+      ? boardToArtboard(lastPointer, { x: inst.x, y: inst.y })
+      : { x: 0, y: 0 };
     const pin: Pin = {
-      schemaVersion: 2,
+      schemaVersion: 3,
       id: crypto.randomUUID(),
       instanceId: sel.instanceId,
       target: sel.target,
-      fallbackX: Math.round(lastPointer.x),
-      fallbackY: Math.round(lastPointer.y),
+      targetPath: sel.path,
+      needsReattachment: false,
+      fallbackX: Math.round(local.x),
+      fallbackY: Math.round(local.y),
       text,
       authorId: currentUser.id,
       authorName: currentUser.name,
@@ -604,7 +1178,7 @@ export default function App() {
 
   const updateMemberRole = async (targetUserId: string, nextRole: BoardRole | "remove") => {
     try {
-      const response = await fetch(`/api/boards/${boardId}/members`, {
+      const response = await fetch(`/api/boards/${currentBoardId}/members`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ userId: targetUserId, role: nextRole }),
@@ -626,21 +1200,58 @@ export default function App() {
     }
   };
 
-  const share = async () => {
-    const url = new URL(location.href);
-    url.searchParams.set("review", "1");
+  const createShareLink = async () => {
     try {
-      await navigator.clipboard.writeText(url.toString());
-      showToast("Review link copied");
+      const response = await fetch(`/api/boards/${currentBoardId}/share-links`, {
+        method: "POST",
+      });
+      const data = (await response.json()) as { id?: string; url?: string; error?: string };
+      if (!response.ok || !data.url || !data.id) {
+        showToast(data.error || "Unable to create share link");
+        return;
+      }
+      setLastShare({ id: data.id, url: data.url });
+      try {
+        await navigator.clipboard.writeText(data.url);
+      } catch {
+        /* clipboard may be denied in headless contexts */
+      }
+      showToast("Reproducible read-only share link created");
     } catch {
-      showToast("Unable to access clipboard");
+      showToast("Network error while creating share link");
+    }
+  };
+
+  const revokeLastShare = async () => {
+    const share = lastShare();
+    if (!share) return;
+    try {
+      const response = await fetch(`/api/boards/${currentBoardId}/share-links/${share.id}`, {
+        method: "DELETE",
+      });
+      if (response.ok) {
+        setLastShare(null);
+        showToast("Share link revoked");
+      }
+    } catch {
+      showToast("Network error while revoking share link");
     }
   };
 
   onSettled(() => {
-    void import("./components/sample-card").then(({ registerSampleCard }) => registerSampleCard());
     const params = new URLSearchParams(location.search);
-    writeReview(params.has("review"));
+    const paramBoard = params.get("board");
+    if (paramBoard && BOARD_ID_PATTERN.test(paramBoard)) {
+      writeBoardId(paramBoard);
+    }
+    const paramShare = params.get("share");
+    if (paramShare && isShareToken(paramShare)) {
+      writeShareToken(paramShare);
+      writeReview(true);
+    } else if (params.has("review")) {
+      writeReview(true);
+    }
+
     try {
       clientId = sessionStorage.getItem("craft-client-id") || crypto.randomUUID();
       sessionStorage.setItem("craft-client-id", clientId);
@@ -649,29 +1260,70 @@ export default function App() {
     }
 
     const onOnline = () => {
-      if (currentUser && !connected()) void connectRoom(currentUser);
+      if ((currentUser || currentShareToken) && !connected()) void connectRoom(currentUser);
     };
+    const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      const typing =
+        target &&
+        (["INPUT", "TEXTAREA", "SELECT", "BUTTON"].includes(target.tagName) ||
+          target.isContentEditable ||
+          target.closest(".artboard") !== null);
+      if (event.code === "Space" && !typing) {
+        const insideArtboard = event
+          .composedPath()
+          .some((node) => node instanceof HTMLElement && node.classList.contains("artboard"));
+        if (!insideArtboard) {
+          event.preventDefault();
+          spaceHeld = true;
+        }
+      }
+    };
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.code === "Space") spaceHeld = false;
+    };
+
     window.addEventListener("online", onOnline);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("resize", bumpOverlay);
+
+    if (typeof ResizeObserver !== "undefined") {
+      resizeObserver = new ResizeObserver(bumpOverlay);
+    }
 
     expiryTimer = window.setInterval(() => {
       const { active, expiredClientIds } = pruneExpiredPresence(currentPeers, Date.now());
       if (expiredClientIds.length > 0) writePeers(active);
     }, 2000);
 
-    void loadSession();
+    if (currentShareToken) {
+      setAuthLoaded(true);
+      void connectRoom(null);
+      void fetchPackages();
+    } else {
+      void loadSession();
+    }
 
     return () => {
       disposed = true;
       window.removeEventListener("online", onOnline);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("resize", bumpOverlay);
+      resizeObserver?.disconnect();
+      endPan();
       if (expiryTimer !== undefined) window.clearInterval(expiryTimer);
       if (toastTimer !== undefined) window.clearTimeout(toastTimer);
       disconnectRoom();
     };
   });
 
+  const showWorkspace = () => authLoaded() && (Boolean(user()) || (Boolean(shareToken()) && !shareError()));
+
   return (
     <Show
-      when={authLoaded() && user()}
+      when={showWorkspace()}
       fallback={
         <div class="auth-shell">
           <div class="auth-card">
@@ -682,36 +1334,46 @@ export default function App() {
               </span>
             </div>
             <Show
-              when={authLoaded()}
-              fallback={<p class="auth-copy">Checking workspace session…</p>}
+              when={!shareError()}
+              fallback={
+                <>
+                  <h1>Link unavailable</h1>
+                  <p class="auth-copy">{shareError()}</p>
+                </>
+              }
             >
-              <h1>Sign in to review</h1>
-              <p class="auth-copy">
-                <Show
-                  when={devAuthEnabled()}
-                  fallback="Auth0 authentication is required on deployed environments."
-                >
-                  Choose a seeded development member to enter the shared Durable Object board room.
+              <Show
+                when={authLoaded()}
+                fallback={<p class="auth-copy">Checking workspace session…</p>}
+              >
+                <h1>Sign in to review</h1>
+                <p class="auth-copy">
+                  <Show
+                    when={devAuthEnabled()}
+                    fallback="Auth0 authentication is required on deployed environments."
+                  >
+                    Choose a seeded development member to enter the shared Durable Object board room.
+                  </Show>
+                </p>
+                <Show when={devAuthEnabled()}>
+                  <div class="auth-list">
+                    <For each={seededUsers()}>
+                      {(member) => (
+                        <button
+                          class="auth-user-button"
+                          onClick={() => void signIn(member.userId)}
+                        >
+                          <span class="avatar">{member.name.slice(0, 1)}</span>
+                          <span class="auth-user-meta">
+                            <strong>{member.name}</strong>
+                            <small>{member.email}</small>
+                          </span>
+                          <span class={`role-pill role-${member.role}`}>{member.role}</span>
+                        </button>
+                      )}
+                    </For>
+                  </div>
                 </Show>
-              </p>
-              <Show when={devAuthEnabled()}>
-                <div class="auth-list">
-                  <For each={seededUsers()}>
-                    {(member) => (
-                      <button
-                        class="auth-user-button"
-                        onClick={() => void signIn(member.userId)}
-                      >
-                        <span class="avatar">{member.name.slice(0, 1)}</span>
-                        <span class="auth-user-meta">
-                          <strong>{member.name}</strong>
-                          <small>{member.email}</small>
-                        </span>
-                        <span class={`role-pill role-${member.role}`}>{member.role}</span>
-                      </button>
-                    )}
-                  </For>
-                </div>
               </Show>
             </Show>
           </div>
@@ -741,6 +1403,9 @@ export default function App() {
               {unsentCount()} unsent
             </span>
           </Show>
+          <Show when={shareToken()}>
+            <span class="share-pill">SHARED REVIEW</span>
+          </Show>
           <Show when={role()}>
             {(currentRole) => (
               <span class={`role-pill role-${currentRole()}`}>{currentRole().toUpperCase()}</span>
@@ -754,13 +1419,36 @@ export default function App() {
               Members
             </button>
           </Show>
-          <button class="share-button" onClick={() => void share()}>
-            ↗ <span>Copy review link</span>
-          </button>
-          <button class="secondary-button" onClick={() => void signOut()}>
-            Sign out
-          </button>
+          <Show when={canShare()}>
+            <button
+              class="share-button"
+              data-last-share-url={lastShare()?.url ?? ""}
+              onClick={() => void createShareLink()}
+            >
+              ↗ <span>Copy review link</span>
+            </button>
+          </Show>
+          <Show when={user()}>
+            <button class="secondary-button" onClick={() => void signOut()}>
+              Sign out
+            </button>
+          </Show>
         </header>
+
+        <Show when={lastShare() && canShare()}>
+          <div class="share-banner" data-testid="share-banner">
+            <span>Read-only link:</span>
+            <code>{lastShare()?.url}</code>
+            <Show when={isOwner()}>
+              <button class="resolve" onClick={() => void revokeLastShare()}>
+                Revoke
+              </button>
+            </Show>
+            <button class="resolve" onClick={() => setLastShare(null)}>
+              Dismiss
+            </button>
+          </div>
+        </Show>
 
         <Show when={showMembers() && isOwner()}>
           <div class="members-drawer" role="region" aria-label="Board permissions">
@@ -796,27 +1484,134 @@ export default function App() {
           </div>
         </Show>
 
+        <Show when={showComponents()}>
+          <div class="components-drawer" role="region" aria-label="Component registry">
+            <div class="members-header">
+              <strong>Approved Component Registry</strong>
+              <button class="resolve" onClick={() => setShowComponents(false)}>
+                Close
+              </button>
+            </div>
+            <div class="packages-list">
+              <For each={packages()}>
+                {(pkg) => (
+                  <div class="package-card" data-package={`${pkg.packageName}@${pkg.version}`}>
+                    <div class="package-top">
+                      <strong>
+                        {pkg.packageName}@{pkg.version}
+                      </strong>
+                      <span class={`status-pill status-${pkg.status}`}>{pkg.status}</span>
+                    </div>
+                    <small>{pkg.tagName}</small>
+                    <Show when={pkg.status === "approved" && canEdit()}>
+                      <div class="package-actions">
+                        <button class="secondary-button" onClick={() => placePackageOnBoard(pkg)}>
+                          Place on board
+                        </button>
+                        <button class="secondary-button" onClick={() => upgradeActiveInstance(pkg)}>
+                          Upgrade active
+                        </button>
+                      </div>
+                    </Show>
+                  </div>
+                )}
+              </For>
+            </div>
+
+            <Show when={canPublish()}>
+              <div class="publish-section">
+                <div class="members-header">
+                  <strong>Publish Manifest</strong>
+                  <div class="preset-btns">
+                    <button
+                      class="resolve"
+                      onClick={() =>
+                        setManifestDraft(JSON.stringify(SAMPLE_VALID_PUBLISH_MANIFEST, null, 2))
+                      }
+                    >
+                      Valid v1.1
+                    </button>
+                    <button
+                      class="resolve"
+                      onClick={() =>
+                        setManifestDraft(JSON.stringify(SAMPLE_REJECTED_PUBLISH_MANIFEST, null, 2))
+                      }
+                    >
+                      Unsafe
+                    </button>
+                  </div>
+                </div>
+                <textarea
+                  class="manifest-input"
+                  aria-label="Component manifest JSON"
+                  value={manifestDraft()}
+                  onInput={(event) => setManifestDraft(event.currentTarget.value)}
+                />
+                <button class="pin-button" onClick={() => void publishManifest()}>
+                  Run publication checks &amp; publish
+                </button>
+                <Show when={publishStatus()}>
+                  <p class="publish-status">{publishStatus()}</p>
+                </Show>
+                <Show when={publishReport()}>
+                  {(report) => (
+                    <ul class="check-report">
+                      <For each={report().checks}>
+                        {(check) => (
+                          <li class={check.passed ? "check-pass" : "check-fail"}>
+                            <strong>{check.id}</strong>: {check.message}
+                          </li>
+                        )}
+                      </For>
+                    </ul>
+                  )}
+                </Show>
+              </div>
+            </Show>
+          </div>
+        </Show>
+
         <div class="workspace">
           <aside class="left-rail">
             <div class="rail-title">WORKSPACE</div>
-            <button class="rail-item active">
+            <button
+              class={showComponents() ? "rail-item" : "rail-item active"}
+              onClick={() => setShowComponents(false)}
+            >
               <span>▦</span> Canvas
             </button>
-            <button class="rail-item" disabled>
-              <span>◫</span> Components <small>soon</small>
+            <button
+              class={showComponents() ? "rail-item active" : "rail-item"}
+              onClick={() => {
+                setShowComponents((open) => !open);
+                void fetchPackages();
+              }}
+            >
+              <span>◫</span> Components
             </button>
             <button class="rail-item" disabled>
               <span>◉</span> Tokens <small>soon</small>
             </button>
             <div class="rail-rule" />
             <div class="rail-title">THIS BOARD</div>
-            <div class="board-tree">
-              <span>▣</span> Welcome card <span class="tree-count">{board().instances.length}</span>
-            </div>
+            <For each={board().instances}>
+              {(inst) => (
+                <button
+                  class={activeInstance()?.id === inst.id ? "board-tree active" : "board-tree"}
+                  onClick={() => {
+                    currentSelectedInstanceId = inst.id;
+                    setSelectedInstanceId(inst.id);
+                  }}
+                >
+                  <span>▣</span> {inst.title}{" "}
+                  <span class="tree-count">v{inst.packageVersion}</span>
+                </button>
+              )}
+            </For>
             <div class="rail-bottom">
-              <span class="avatar">{user()?.name.slice(0, 1) ?? "U"}</span>
+              <span class="avatar">{(user()?.name ?? "S").slice(0, 1)}</span>
               <div>
-                <strong>{user()?.name}</strong>
+                <strong>{user()?.name ?? "Shared Reviewer"}</strong>
                 <small>
                   rev {revision()} · {role() ?? "viewer"}
                 </small>
@@ -828,11 +1623,24 @@ export default function App() {
             <div class="canvas-toolbar">
               <div>
                 <strong>Component canvas</strong>
-                <span>Inspect a live component, switch tokens, and pin threaded feedback.</span>
+                <span>
+                  <Show
+                    when={reattachingPinId()}
+                    fallback="Inspect nested open Shadow Roots, switch tokens, pan (Space+drag), and pin critiques."
+                  >
+                    Reattach mode: click a target element inside the component to re-anchor the pin.
+                  </Show>
+                </span>
               </div>
               <div class="toolbar-actions">
                 <span class="mode-pill">
-                  {review() ? "READ ONLY" : canEdit() ? "EDIT MODE" : canComment() ? "COMMENT ONLY" : "VIEWER"}
+                  {shareToken() || review()
+                    ? "READ ONLY"
+                    : canEdit()
+                      ? "EDIT MODE"
+                      : canComment()
+                        ? "COMMENT ONLY"
+                        : "VIEWER"}
                 </span>
                 <div class="token-group" role="group" aria-label="Token presets">
                   <For each={TOKEN_PRESET_IDS}>
@@ -855,6 +1663,18 @@ export default function App() {
                   Wider
                 </button>
                 <button
+                  onClick={() => {
+                    writePan(0, 0);
+                    writeZoom(1);
+                    if (stage) {
+                      stage.scrollLeft = 0;
+                      stage.scrollTop = 0;
+                    }
+                  }}
+                >
+                  Reset view
+                </button>
+                <button
                   disabled={!canEdit()}
                   onClick={() => {
                     dispatch({
@@ -870,75 +1690,134 @@ export default function App() {
               </div>
             </div>
 
-            <div class="stage-viewport" ref={stage} onPointerMove={onStagePointerMove}>
+            <div
+              class="stage-viewport"
+              ref={stage}
+              tabindex={0}
+              onScroll={bumpOverlay}
+              onPointerDown={onStagePointerDown}
+              onPointerMove={onStagePointerMove}
+              onPointerUp={onStagePointerUp}
+              onPointerCancel={onStagePointerUp}
+            >
               <div
                 class="stage-grid"
-                style={{ transform: `scale(${zoom()})`, "transform-origin": "0 0" }}
+                style={{
+                  transform: `scale(${zoom()}) translate(${panX()}px, ${panY()}px)`,
+                  "transform-origin": "0 0",
+                }}
               >
-                <div class="stage-label">DESIGN REVIEW / 002 · REV {revision()}</div>
+                <div class="stage-label">
+                  REVIEW BETA / REV {revision()} · PAN {panX()},{panY()}
+                </div>
                 <For each={instanceIds()}>
                   {(instId) => {
                     const inst = () => board().instances.find((item) => item.id === instId);
-                    const themeVars = () => {
-                      const current = inst();
-                      return current ? TOKEN_THEMES[current.tokenPreset].vars : TOKEN_THEMES.paper.vars;
-                    };
+                    const exists = createMemo(() => board().instances.some((item) => item.id === instId));
                     return (
-                      <Show when={inst()}>
-                        {(current) => (
+                      <Show when={exists()}>
+                        <div
+                          class="artboard"
+                          data-instance-id={inst()!.id}
+                          data-package-version={inst()!.packageVersion}
+                          data-token-preset={inst()!.tokenPreset}
+                          style={{
+                            left: `${inst()!.x}px`,
+                            top: `${inst()!.y}px`,
+                            width: `${inst()!.width}px`,
+                          }}
+                        >
                           <div
-                            class="artboard"
-                            data-instance-id={current().id}
-                            data-token-preset={current().tokenPreset}
-                            style={{
-                              left: `${current().x}px`,
-                              top: `${current().y}px`,
-                              width: `${current().width}px`,
+                            class="artboard-heading"
+                            onPointerDown={(event) => {
+                              const current = inst();
+                              if (current) startDrag(current, event);
+                            }}
+                            onPointerMove={moveDrag}
+                            onPointerUp={endDrag}
+                            onPointerCancel={endDrag}
+                          >
+                            <span class="artboard-icon">◧</span>
+                            <span>{inst()!.title}</span>
+                            <span class="artboard-version">v{inst()!.packageVersion}</span>
+                            <span class="drag-hint">⋮⋮</span>
+                          </div>
+                          <div
+                            class="artboard-content"
+                            onClick={(event) => {
+                              const current = inst();
+                              if (current) inspect(current, event);
                             }}
                           >
-                            <div
-                              class="artboard-heading"
-                              onPointerDown={(event) => startDrag(current(), event)}
-                              onPointerMove={moveDrag}
-                              onPointerUp={endDrag}
-                              onPointerCancel={endDrag}
-                            >
-                              <span class="artboard-icon">◧</span>
-                              <span>{current().title}</span>
-                              <span class="artboard-version">v{current().packageVersion}</span>
-                              <span class="drag-hint">⋮⋮</span>
-                            </div>
-                            <div
-                              class="artboard-content"
-                              onClick={(event) => inspect(current().id, event)}
-                            >
-                              <critique-sample-card
-                                style={{
-                                  display: "block",
-                                  "container-type": "inline-size",
-                                  ...themeVars(),
-                                }}
-                              />
-                            </div>
-                            <div class="artboard-footer">
-                              <span>{current().width} × auto</span>
-                              <span>{TOKEN_THEMES[current().tokenPreset].label.toUpperCase()} · OPEN SHADOW ROOT</span>
-                            </div>
+                            <ArtboardComponentHost
+                              instance={inst()!}
+                              shareToken={shareToken()}
+                              onMounted={(el) => {
+                                if (el) {
+                                  hostElements.set(instId, el);
+                                  resizeObserver?.observe(el);
+                                  scheduleOverlayMeasure();
+                                } else {
+                                  const prev = hostElements.get(instId);
+                                  if (prev) resizeObserver?.unobserve(prev);
+                                  hostElements.delete(instId);
+                                }
+                              }}
+                            />
                           </div>
-                        )}
+                          <div class="artboard-footer">
+                            <span>{inst()!.width} × auto</span>
+                            <span>
+                              {TOKEN_THEMES[inst()!.tokenPreset].label.toUpperCase()} · OPEN SHADOW ROOT
+                            </span>
+                          </div>
+                        </div>
                       </Show>
                     );
                   }}
                 </For>
+
+                <Show when={selectionBox()}>
+                  {(box) => (
+                    <div
+                      class="selection-box"
+                      style={{
+                        left: `${box().left}px`,
+                        top: `${box().top}px`,
+                        width: `${box().width}px`,
+                        height: `${box().height}px`,
+                      }}
+                    />
+                  )}
+                </Show>
+
+                <For each={pinAnchors()}>
+                  {(item, index) => (
+                    <div
+                      class={item.pin.needsReattachment ? "pin-marker stale" : "pin-marker"}
+                      data-pin-marker={item.pin.id}
+                      data-anchored={item.anchored ? "true" : "false"}
+                      style={{
+                        left: `${item.x}px`,
+                        top: `${item.y}px`,
+                        transform: `translate(-50%, -50%) scale(${1 / zoom()})`,
+                      }}
+                      title={`${item.pin.target}: ${item.pin.text}`}
+                    >
+                      {index() + 1}
+                    </div>
+                  )}
+                </For>
               </div>
+
               <For each={Object.values(peers())}>
                 {(entry) => (
                   <div
                     class="peer-cursor"
                     data-peer-id={entry.userId}
                     style={{
-                      left: `${entry.x * zoom()}px`,
-                      top: `${entry.y * zoom()}px`,
+                      left: `${(entry.x + panX()) * zoom()}px`,
+                      top: `${(entry.y + panY()) * zoom()}px`,
                     }}
                   >
                     ↖ <span>{entry.userName}</span>
@@ -948,12 +1827,13 @@ export default function App() {
                   </div>
                 )}
               </For>
+
               <div class="zoom-control">
-                <button onClick={() => setZoom((z) => Math.max(0.5, +(z - 0.1).toFixed(1)))}>
+                <button onClick={() => writeZoom(Math.max(0.5, +(currentZoom - 0.1).toFixed(1)))}>
                   −
                 </button>
                 <span>{Math.round(zoom() * 100)}%</span>
-                <button onClick={() => setZoom((z) => Math.min(2, +(z + 0.1).toFixed(1)))}>
+                <button onClick={() => writeZoom(Math.min(2, +(currentZoom + 0.1).toFixed(1)))}>
                   +
                 </button>
               </div>
@@ -962,113 +1842,176 @@ export default function App() {
 
           <aside class="right-panel">
             <div class="panel-tabs">
-              <button class="current">
+              <button
+                class={rightTab() === "critique" ? "current" : ""}
+                onClick={() => setRightTab("critique")}
+              >
                 Critique <span>{board().pins.length}</span>
               </button>
-              <button disabled>Checks</button>
-            </div>
-            <div class="panel-body">
-              <div class="panel-eyebrow">PINNED FEEDBACK</div>
-              <Show
-                when={selected()}
-                fallback={
-                  <div class="empty-state">
-                    <div class="empty-icon">⌖</div>
-                    <h3>Select an element</h3>
-                    <p>Click a heading, paragraph, or button in the live component to anchor feedback.</p>
-                  </div>
-                }
+              <button
+                class={rightTab() === "checks" ? "current" : ""}
+                onClick={() => setRightTab("checks")}
               >
-                {(sel) => (
+                Checks <span>{board().findings.length}</span>
+              </button>
+            </div>
+
+            <div class="panel-body">
+              <Show
+                when={rightTab() === "critique"}
+                fallback={
                   <>
-                    <div class="selection-card">
-                      <span>SELECTED ELEMENT</span>
-                      <strong>{sel().target}</strong>
-                      <small>{sel().instanceId} · v1.0.0</small>
-                    </div>
+                    <div class="panel-eyebrow">AUTOMATED CHECKS</div>
                     <Show when={canComment()}>
-                      <label class="comment-label" for="comment">
-                        Add a critique
-                      </label>
-                      <textarea
-                        id="comment"
-                        placeholder="What should the team consider?"
-                        value={draft()}
-                        onInput={(event) => setDraft(event.currentTarget.value)}
-                      />
-                      <button
-                        class="pin-button"
-                        onClick={addPin}
-                        disabled={!draft().trim()}
-                      >
-                        Pin comment →
+                      <button class="pin-button" onClick={runChecks}>
+                        Run checks
                       </button>
+                    </Show>
+                    <p class="checks-note">
+                      Automated checks report measured evidence; they are not a complete accessibility certification.
+                    </p>
+                    <For each={board().findings}>
+                      {(finding) => (
+                        <div
+                          class={`finding-card finding-${finding.severity}`}
+                          data-finding-rule={finding.rule}
+                        >
+                          <div class="thread-top">
+                            <span class="thread-target">{finding.rule}</span>
+                            <span class={`severity-pill severity-${finding.severity}`}>
+                              {finding.severity}
+                            </span>
+                          </div>
+                          <p>{finding.message}</p>
+                          <small class="finding-meta">
+                            #{finding.target} · v{finding.packageVersion} · {finding.viewportWidth}px ·{" "}
+                            {finding.theme} · {finding.state}
+                          </small>
+                          <small class="finding-meta">Measured: {finding.measured}</small>
+                        </div>
+                      )}
+                    </For>
+                    <Show when={board().findings.length === 0}>
+                      <p class="no-threads">No findings recorded yet.</p>
                     </Show>
                   </>
-                )}
-              </Show>
-              <div class="comments-heading">
-                Threads <span>{board().pins.length}</span>
-              </div>
-              <For each={board().pins}>
-                {(pin) => (
-                  <div class="thread" data-pin-id={pin.id}>
-                    <div class="thread-top">
-                      <span class="thread-target">⌖ {pin.target}</span>
-                      <span>{pin.resolved ? "Resolved" : "Open"}</span>
+                }
+              >
+                <div class="panel-eyebrow">PINNED FEEDBACK</div>
+                <Show
+                  when={selected()}
+                  fallback={
+                    <div class="empty-state">
+                      <div class="empty-icon">⌖</div>
+                      <h3>Select an element</h3>
+                      <p>
+                        Click any element—including inside nested open Shadow Roots—to anchor feedback.
+                      </p>
                     </div>
-                    <p>{pin.text}</p>
-                    <div class="thread-author">
-                      <span class="avatar small">{pin.authorName.slice(0, 1)}</span>
-                      {pin.authorName}
-                    </div>
-                    <Show when={pin.replies.length > 0}>
-                      <div class="replies">
-                        <For each={pin.replies}>
-                          {(reply) => (
-                            <div class="reply-item">
-                              <strong>{reply.authorName}</strong>
-                              <p>{reply.text}</p>
-                            </div>
-                          )}
-                        </For>
+                  }
+                >
+                  {(sel) => (
+                    <>
+                      <div class="selection-card">
+                        <span>SELECTED ELEMENT</span>
+                        <strong>{sel().target}</strong>
+                        <small>
+                          {sel().path.join(" › ")} · {sel().instanceId}
+                        </small>
                       </div>
-                    </Show>
-                    <Show when={canComment()}>
-                      <div class="reply-form">
-                        <input
-                          type="text"
-                          aria-label={`Reply to ${pin.target}`}
-                          placeholder="Reply…"
-                          value={replyDrafts()[pin.id] ?? ""}
-                          onInput={(event) =>
-                            setReplyDrafts((current) => ({
-                              ...current,
-                              [pin.id]: event.currentTarget.value,
-                            }))
-                          }
+                      <Show when={canComment()}>
+                        <label class="comment-label" for="comment">
+                          Add a critique
+                        </label>
+                        <textarea
+                          id="comment"
+                          placeholder="What should the team consider?"
+                          value={draft()}
+                          onInput={(event) => setDraft(event.currentTarget.value)}
                         />
-                        <button
-                          class="reply-button"
-                          disabled={!(replyDrafts()[pin.id] ?? "").trim()}
-                          onClick={() => addReply(pin.id)}
-                        >
-                          Reply
+                        <button class="pin-button" onClick={addPin} disabled={!draft().trim()}>
+                          Pin comment →
                         </button>
+                      </Show>
+                    </>
+                  )}
+                </Show>
+                <div class="comments-heading">
+                  Threads <span>{board().pins.length}</span>
+                </div>
+                <For each={board().pins}>
+                  {(pin) => (
+                    <div class="thread" data-pin-id={pin.id}>
+                      <div class="thread-top">
+                        <span class="thread-target">⌖ {pin.target}</span>
+                        <span>{pin.resolved ? "Resolved" : "Open"}</span>
                       </div>
-                      <button class="resolve" onClick={() => toggleResolve(pin)}>
-                        {pin.resolved ? "Reopen" : "Resolve"}
-                      </button>
-                    </Show>
-                  </div>
-                )}
-              </For>
-              <Show when={board().pins.length === 0}>
-                <p class="no-threads">No critique threads yet.</p>
+                      <Show when={pin.needsReattachment}>
+                        <div class="reattach-banner">
+                          <span>Needs reattachment</span>
+                          <Show when={canComment()}>
+                            <button
+                              class="resolve"
+                              onClick={() => writeReattaching(pin.id)}
+                            >
+                              {reattachingPinId() === pin.id ? "Click target…" : "Reattach"}
+                            </button>
+                          </Show>
+                        </div>
+                      </Show>
+                      <p>{pin.text}</p>
+                      <div class="thread-author">
+                        <span class="avatar small">{pin.authorName.slice(0, 1)}</span>
+                        {pin.authorName}
+                      </div>
+                      <Show when={pin.replies.length > 0}>
+                        <div class="replies">
+                          <For each={pin.replies}>
+                            {(reply) => (
+                              <div class="reply-item">
+                                <strong>{reply.authorName}</strong>
+                                <p>{reply.text}</p>
+                              </div>
+                            )}
+                          </For>
+                        </div>
+                      </Show>
+                      <Show when={canComment()}>
+                        <div class="reply-form">
+                          <input
+                            type="text"
+                            aria-label={`Reply to ${pin.target}`}
+                            placeholder="Reply…"
+                            value={replyDrafts()[pin.id] ?? ""}
+                            onInput={(event) =>
+                              setReplyDrafts((current) => ({
+                                ...current,
+                                [pin.id]: event.currentTarget.value,
+                              }))
+                            }
+                          />
+                          <button
+                            class="reply-button"
+                            disabled={!(replyDrafts()[pin.id] ?? "").trim()}
+                            onClick={() => addReply(pin.id)}
+                          >
+                            Reply
+                          </button>
+                        </div>
+                        <button class="resolve" onClick={() => toggleResolve(pin)}>
+                          {pin.resolved ? "Reopen" : "Resolve"}
+                        </button>
+                      </Show>
+                    </div>
+                  )}
+                </For>
+                <Show when={board().pins.length === 0}>
+                  <p class="no-threads">No critique threads yet.</p>
+                </Show>
               </Show>
             </div>
             <div class="panel-note">
-              v0.2 Durable Object room: SQLite source of truth, revision replay, role-checked ops, and transient presence.
+              v0.5 Review beta: immutable approved packages, nested Shadow DOM inspection, checks, and server-enforced share links.
             </div>
           </aside>
         </div>

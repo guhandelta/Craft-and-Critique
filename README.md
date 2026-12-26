@@ -1,6 +1,6 @@
-# Craft & Critique — v0.2 Collaborative Room
+# Craft & Critique — v0.5 Review Beta
 
-SolidStart + Cloudflare Workers collaborative component-review canvas backed by **SQLite Durable Object rooms**, **versioned schemas**, **role-based permissions**, **revision replay**, **transient cursor & selection presence**, and a **temporary `localStorage` unsent-edit buffer**.
+SolidStart + Cloudflare Workers collaborative spatial design and component critique canvas backed by **two SQLite Durable Objects** (`BoardRoom` and `ComponentRegistry`), **immutable approved Web Component packages**, **nested open Shadow Root inspection**, **transform-aware pin alignment**, **automated checks with persisted findings**, and **server-enforced revocable read-only share links**.
 
 ## Quick Start
 
@@ -9,7 +9,7 @@ npm install
 npm run dev
 ```
 
-Open `http://127.0.0.1:5173/` in two browser contexts and sign in as two seeded development members (for example, **Ada Lovelace** as `owner` and **Grace Hopper** as `editor`) to collaborate in real time.
+Open `http://127.0.0.1:5173/` and sign in as a seeded development member (for example, **Ada Lovelace** as `owner` or **Grace Hopper** as `editor`). Open a second browser context to collaborate in real time, or click **Copy review link** to generate a revocable read-only share link for an unauthenticated viewer.
 
 ## Commands
 
@@ -19,48 +19,48 @@ Open `http://127.0.0.1:5173/` in two browser contexts and sign in as two seeded 
 | `npm run check` | Runs strict TypeScript type checking (`tsc --noEmit`) |
 | `npm run test:unit` | Runs Vitest unit tests with enforced 100% V8 coverage on `src/lib/**/*.ts` |
 | `npm run test:e2e` | Runs Playwright E2E tests against dev (`5187`) and production preview (`4187`) |
-| `npm run build` | Builds client assets and Cloudflare Workers bundle |
+| `npm run build` | Builds client assets and Cloudflare Workers SSR bundle |
 | `npm run verify` | Runs `check`, `test:unit`, `test:e2e`, and `build` |
 
-## What v0.2 Implements
+## What v0.5 Implements
 
-### Versioned Schemas & Safe Migration (`src/lib/board.ts`, `src/lib/protocol.ts`)
-- `Board` (`schemaVersion: 2`), `ComponentInstance` (`schemaVersion: 1`), `Pin` (`schemaVersion: 2`) with replies, and `Operation` (`schemaVersion: 2`).
-- Token presets (`paper`, `sage`, `slate`) applied to CSS custom properties inside `<critique-sample-card>`'s open Shadow Root without unmounting overlays.
-- Safe migration (`migrateBoard`) upgrades existing v0.1 Durable Object SQLite rooms cleanly on startup while clamping bounds and deduplicating legacy pins.
+### Component Manifest, Registry & Publication Checks (`src/lib/registry.ts`, `src/registry.ts`)
+- Dedicated SQLite-backed `ComponentRegistry` Durable Object storing manifests, publication reports, SHA-256 content integrity hashes, and entry sources.
+- **12 publication checks** executed on every `POST /api/packages`: Solid compatibility, design-system compatibility, allowlisted dependencies with bounded semver ranges, unsafe global API detection (`eval`, `new Function`, `localStorage`, `document.body`, `fetch`, global listeners, etc.), open Shadow Root mount contract + critique IDs, `disconnectedCallback` unmount, scoped overlays, visible focus styling, semantic keyboard controls, container-safe sizing (rejecting `vw`/`vh`/`min-h-screen`), `:host` `font-family` baseline + scoped CSS properties, and paired listener/timer cleanup.
+- **Immutability & conflict protection:** Approved `(packageName, version)` entries return `409 Conflict` on re-publish; colliding `tagName`s across approved packages return `409 Conflict`.
+- **Bundle serving:** Approved bundles serve from immutable URLs (`/api/packages/<encodedPkg>/<version>/bundle.js`) with `Cache-Control: public, max-age=31536000, immutable` and `X-Content-Type-Options: nosniff`. Rejected or missing packages return `403` / `404` and **cannot be mounted** via direct HTTP or WebSocket operations (`BoardRoom` verifies every `add-instance` and `upgrade-instance` against `ComponentRegistry` via `/internal/verify`).
+- Seeded approved packages: `@craft/welcome-card@1.0.0` (with nested open Shadow Root `<critique-status-pill-1-0-0>`) and `@craft/welcome-card@2.0.0` (removes `eyebrow` and adds `badge` for upgrade/reattachment review).
 
-### Workspace Membership & Board Permissions (`src/lib/permissions.ts`)
-- Four roles: `owner`, `editor`, `commenter`, and `viewer`, with board-level role overrides taking precedence over workspace roles.
-- Operation matrix enforced server-side on **both** HTTP and WebSocket paths (re-reading effective role from SQLite on every WebSocket message):
-  - `viewer`: read-only; all edit/comment operations return `403` / `FORBIDDEN`.
-  - `commenter`: allowed `add-pin`, `reply-pin`, `resolve-pin` only; layout/token/reset return `403` / `FORBIDDEN`.
-  - `editor`: full board editing and commenting.
-  - `owner`: full access plus member role management (`PUT /api/boards/:id/members`), with last-owner demotion/removal protection (`400`).
-- Incoming `x-craft-*` headers are stripped at the Worker boundary before forwarding verified actor headers to `BoardRoom`.
+### Versioned v3 Schemas & Migrations (`src/lib/board.ts`, `src/lib/protocol.ts`)
+- `Board` (`schemaVersion: 3`) with `findings: CheckFinding[]`, `ComponentInstance` (`schemaVersion: 2`) recording `bundleUrl`, `integrity`, and `state`, `Pin` (`schemaVersion: 3`) recording hierarchical `targetPath` and `needsReattachment`, and `Operation` (`schemaVersion: 3`) with 12 validated operation types.
+- `migrateBoard()` automatically upgrades legacy v1 and v2 Durable Object boards on startup.
 
-### Endpoints & Durable Object Room (`src/worker.ts`, `src/room.ts`)
-- `GET /api/auth/me` — returns session state and (in local dev only) seeded development users.
-- `POST /api/auth/session` — issues an HMAC-SHA256 signed `HttpOnly` session cookie (local dev only; returns `401` on deployed hosts).
-- `POST /api/auth/logout` — clears the session cookie.
-- `GET /api/boards/:id` or `GET /api/boards/:id/snapshot` — returns latest snapshot + revision + active presence, or upgrades to WebSocket (with optional `?since=<rev>` replay).
-- `GET /api/boards/:id/operations?since=<rev>` — returns up to 500 stored operations strictly after `since` in revision order (`truncated` indicates more).
-- `POST /api/boards/:id/operations` — validates payload size (`<= 16 KB`), schema, and role; deduplicates by `op.id`; persists atomically in SQLite; broadcasts `applied`.
-- `GET / PUT /api/boards/:id/members` — lists workspace/board members and updates board role overrides (owner-only).
+### Recursive Shadow DOM Inspection & Coordinate Transform (`src/lib/inspector.ts`, `src/lib/coordinates.ts`)
+- Walks open Shadow Roots recursively (`MAX_SHADOW_DEPTH = 16`), resolving outer-to-inner `targetPath` arrays from `event.composedPath()` (e.g., `card › status-pill › pill-label`).
+- Explicit screen ↔ board ↔ artboard transforms matching CSS `scale(zoom) translate(panX, panY)` keep selection boxes and pin markers aligned across **pan** (`Space` + drag on empty canvas), **zoom** (`50%–200%`), **scroll**, and **artboard resize** (`240px–600px`).
+- Upgrading a package version automatically evaluates pin attachments and flags missing targets as **Needs reattachment** until re-anchored to a new element.
 
-### Sync, Presence & Reconnect Recovery
-- **SQLite is the source of truth.** Clearing `localStorage` and reloading recovers the exact durable state from the room.
-- **`localStorage` is only a temporary unsent-edit buffer** (`src/lib/unsent-buffer.ts`), scoped per `(boardId, userId)` and cleared automatically once operations are acknowledged (`applied`) or rejected (`error`).
-- **Reconnect recovery** loads the latest snapshot, replays missed operations after the client's last known revision, and flushes queued unsent ops in order.
-- **Transient presence** (`src/lib/presence.ts`) broadcasts cursor coordinates and selected Shadow DOM target (`#heading`, etc.) with client throttling (60ms, bypassed on selection changes), server throttling (30ms), WebSocket attachment storage, disconnect cleanup, and Durable Object `alarm()` expiry (15s TTL).
+### Automated Checks & Persisted Findings (`src/lib/checks.ts`)
+- Right-panel **Checks** tab runs 5 checks across mounted instances: `text-contrast` (WCAG 2.1), `accessible-name`, `keyboard-focus`, `horizontal-overflow`, and `token-deviation`.
+- Findings persist in SQLite via `record-findings` with `packageVersion`, `viewportWidth`, `theme`, `state`, `target`, `rule`, `severity`, `measured`, and `expected` values. Automated findings are presented as **checks**, not a full accessibility certification.
 
-### Observability & Security Gate
-- `cloudflare.config.ts` enables Workers logs and traces (`observability: { enabled: true, traces: { enabled: true } }`).
-- **OAuth/Auth0 is not connected yet.** Deployed environments without a configured signing secret return `401` for all board and dev-auth endpoints. See `.env.example` for public Auth0 configuration placeholders. Keep secrets out of `VITE_` variables.
+### Collaboration, Permissions & Server-Enforced Share Links (`src/room.ts`, `src/worker.ts`, `src/lib/share.ts`)
+- Roles: `owner`, `editor`, `commenter`, and `viewer`, enforced server-side on HTTP and WebSocket routes with anti-spoofing `x-craft-*` header stripping.
+- `POST /api/boards/:id/share-links` creates a revocable, expiring (7-day default) SHA-256-hashed share token (`/?board=<id>&share=<token>`). Unauthenticated guests can load the live board, comments, and findings from the server, cannot mutate the board (`403` / `FORBIDDEN`), and lose access immediately on owner revocation (`DELETE /api/boards/:id/share-links/:linkId` → `401` and closes active share WebSockets).
+- **SQLite is the source of truth;** `localStorage` is used solely as a temporary per-`(boardId, userId)` unsent-edit buffer during offline disconnects.
 
-## Verification
+### API Surface
 
-See [TESTING.md](./TESTING.md) for the full unit and Playwright E2E test matrix, measured 100% coverage details, and remaining post-v0.2 release gates.
+| Endpoint | Methods | Notes |
+| --- | --- | --- |
+| `/api/auth/me`, `/session`, `/logout` | `GET`, `POST` | Dev-only seeded sessions (`401` on deployed hosts without Auth0) |
+| `/api/packages` | `GET`, `POST` | List registry packages or publish a manifest (`owner`/`editor` only) |
+| `/api/packages/:pkg/:version/bundle.js` | `GET` | Immutable ESM bundle (`403` for rejected packages) |
+| `/api/boards/:id` or `/snapshot` | `GET` / `WS` | Snapshot + revision + active presence, or WebSocket room with `?since=` replay |
+| `/api/boards/:id/operations` | `GET`, `POST` | Ordered revision replay (`?since=`) or validated operation submit |
+| `/api/boards/:id/members` | `GET`, `PUT` | List members or update board role overrides (`owner` only) |
+| `/api/boards/:id/share-links` | `GET`, `POST`, `DELETE /:linkId` | Manage revocable read-only share links |
 
-## Work plan
+## Verification & Security Gate
 
-See [PLAN.md](./PLAN.md) for the v0.2 scope, verified status, remaining release gates, and next milestones.
+See [TESTING.md](./TESTING.md) for the full unit (11 suites, 66 tests, 100% coverage on `src/lib/**/*.ts`) and Playwright E2E (5 suites) matrix. Auth0 OAuth/PKCE + JWKS verification remains required before production deployment; deployed environments without `SESSION_SECRET` continue to return `401` on all board, package, and dev-auth routes.

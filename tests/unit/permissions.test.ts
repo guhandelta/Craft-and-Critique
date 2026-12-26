@@ -2,9 +2,11 @@ import { describe, expect, it } from "vitest";
 import {
   BOARD_ROLES,
   canCommentOnBoard,
+  canCreateShareLinks,
   canEditBoard,
   canManageMembers,
   canPerformOperation,
+  canPublishPackages,
   canReadBoard,
   isBoardRole,
   resolveEffectiveRole,
@@ -15,12 +17,17 @@ import {
 } from "../../src/lib/permissions";
 
 const ALL_OPS: OperationType[] = [
+  "add-instance",
+  "upgrade-instance",
+  "remove-instance",
   "move-instance",
   "resize-instance",
   "set-token",
   "add-pin",
   "reply-pin",
   "resolve-pin",
+  "reattach-pin",
+  "record-findings",
   "reset",
 ];
 
@@ -52,6 +59,12 @@ describe("permissions and roles", () => {
     expect(canCommentOnBoard("viewer")).toBe(false);
     expect(canManageMembers("owner")).toBe(true);
     expect(canManageMembers("editor")).toBe(false);
+    expect(canPublishPackages("owner")).toBe(true);
+    expect(canPublishPackages("editor")).toBe(true);
+    expect(canPublishPackages("commenter")).toBe(false);
+    expect(canCreateShareLinks("owner")).toBe(true);
+    expect(canCreateShareLinks("editor")).toBe(true);
+    expect(canCreateShareLinks("viewer")).toBe(false);
   });
 
   it("enforces operation matrix across all roles", () => {
@@ -60,7 +73,7 @@ describe("permissions and roles", () => {
       expect(canPerformOperation("viewer", { type: opType })).toBe(false);
       expect(canPerformOperation("editor", { type: opType })).toBe(true);
       expect(canPerformOperation("owner", { type: opType })).toBe(true);
-      const commenterAllowed = ["add-pin", "reply-pin", "resolve-pin"].includes(opType);
+      const commenterAllowed = ["add-pin", "reply-pin", "resolve-pin", "reattach-pin"].includes(opType);
       expect(canPerformOperation("commenter", { type: opType })).toBe(commenterAllowed);
     }
   });

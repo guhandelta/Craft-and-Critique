@@ -10,6 +10,7 @@ import {
   type Board,
 } from "./lib/board";
 import {
+  canCreateShareLinks,
   canManageMembers,
   canPerformOperation,
   isBoardRole,
@@ -36,9 +37,30 @@ import {
   type RoomMessage,
   type StoredOperation,
 } from "./lib/protocol";
+import {
+  buildShareUrl,
+  DEFAULT_SHARE_TTL_MS,
+  hashShareToken,
+  isShareLinkActive,
+  isShareToken,
+  type ShareLinkRecord,
+} from "./lib/share";
 
-const MAX_PAYLOAD_BYTES = 16_384;
+const MAX_PAYLOAD_BYTES = 32_768;
 const MAX_REPLAY_LIMIT = 500;
+const REGISTRY_ROOM_NAME = "global-component-registry";
+
+type RegistryStub = { fetch(request: Request): Promise<Response> };
+type RegistryNamespace = { idFromName(name: string): unknown; get(id: unknown): RegistryStub };
+type VerifiedPackage = {
+  approved: true;
+  packageName: string;
+  version: string;
+  tagName: string;
+  bundleUrl: string;
+  integrity: string;
+  critiqueIds: string[];
+};
 
 type SocketAttachment = {
   clientId: string;
@@ -47,6 +69,7 @@ type SocketAttachment = {
   userName: string;
   workspaceId: string;
   role: BoardRole;
+  shareLinkId: string | null;
   presence: PresenceEntry | null;
   lastPresenceAt: number;
 };
@@ -54,28 +77,32 @@ type SocketAttachment = {
 type ActorContext = {
   user: AuthUser;
   boardId: string;
+  role: BoardRole;
+  shareMode: boolean;
+  shareLinkId: string | null;
+};
+
+type ShareRow = {
+  id: string;
+  token_hash: string;
+  created_by: string;
+  created_at: number;
+  expires_at: number;
+  revoked: number;
+  pinned_revision: number;
 };
 
 function noStoreJson(data: unknown, status = 200): Response {
   return Response.json(data, { status, headers: { "Cache-Control": "no-store" } });
 }
 
-function readActorFromRequest(request: Request): ActorContext | null {
-  const id = request.headers.get("x-craft-user-id");
-  const name = request.headers.get("x-craft-user-name");
-  const email = request.headers.get("x-craft-user-email");
-  const workspaceId = request.headers.get("x-craft-workspace-id");
-  const boardId = request.headers.get("x-craft-board-id");
-  if (!id || !name || !email || !workspaceId || !boardId) return null;
-  return { user: { id, name, email, workspaceId }, boardId };
-}
-
-function parseSubpath(pathname: string): string {
+function parseBoardPath(pathname: string): { boardId: string; subpath: string } {
   const prefix = "/api/boards/";
-  if (!pathname.startsWith(prefix)) return "";
+  if (!pathname.startsWith(prefix)) return { boardId: DEFAULT_BOARD_ID, subpath: "" };
   const rest = pathname.slice(prefix.length);
   const slashIndex = rest.indexOf("/");
-  return slashIndex === -1 ? "" : rest.slice(slashIndex);
+  if (slashIndex === -1) return { boardId: rest, subpath: "" };
+  return { boardId: rest.slice(0, slashIndex), subpath: rest.slice(slashIndex) };
 }
 
 function parseNonNegativeInt(raw: string | null): number | null {
@@ -83,6 +110,14 @@ function parseNonNegativeInt(raw: string | null): number | null {
   if (!/^\d+$/.test(raw.trim())) return null;
   const value = Number(raw.trim());
   return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function safeJsonParse(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
 }
 
 export class BoardRoom extends DurableObject<unknown> {
@@ -124,6 +159,19 @@ export class BoardRoom extends DurableObject<unknown> {
         BOARD_SCHEMA_VERSION,
         JSON.stringify(createInitialBoard()),
       );
+      const existing = sql
+        .exec<{ schema_version: number; revision: number; json: string }>(
+          "SELECT schema_version, revision, json FROM board WHERE id = 1",
+        )
+        .toArray()[0];
+      if (existing && existing.schema_version < BOARD_SCHEMA_VERSION) {
+        const migrated = migrateBoard(safeJsonParse(existing.json), DEFAULT_BOARD_ID, DEFAULT_WORKSPACE_ID);
+        sql.exec(
+          "UPDATE board SET schema_version = ?, json = ? WHERE id = 1",
+          BOARD_SCHEMA_VERSION,
+          JSON.stringify(migrated),
+        );
+      }
     }
 
     const opCols = sql.exec<{ name: string }>("PRAGMA table_info(operations)").toArray();
@@ -139,6 +187,9 @@ export class BoardRoom extends DurableObject<unknown> {
     );
     sql.exec(
       "CREATE TABLE IF NOT EXISTS board_members (user_id TEXT PRIMARY KEY, role TEXT NOT NULL)",
+    );
+    sql.exec(
+      "CREATE TABLE IF NOT EXISTS share_links (id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL, created_by TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, pinned_revision INTEGER NOT NULL)",
     );
 
     for (const member of SEEDED_MEMBERS) {
@@ -192,6 +243,20 @@ export class BoardRoom extends DurableObject<unknown> {
     return members;
   }
 
+  private listShareLinks(): ShareLinkRecord[] {
+    const rows = this.ctx.storage.sql
+      .exec<ShareRow>("SELECT * FROM share_links ORDER BY created_at DESC")
+      .toArray();
+    return rows.map((row) => ({
+      id: row.id,
+      createdBy: row.created_by,
+      createdAt: row.created_at,
+      expiresAt: row.expires_at,
+      revoked: row.revoked === 1,
+      pinnedRevision: row.pinned_revision,
+    }));
+  }
+
   private resolveRole(userId: string, workspaceId: string): BoardRole | null {
     const wsRow = this.ctx.storage.sql
       .exec<{ role: string }>(
@@ -206,6 +271,132 @@ export class BoardRoom extends DurableObject<unknown> {
     const workspaceRole = wsRow && isBoardRole(wsRow.role) ? wsRow.role : null;
     const boardRole = boardRow && isBoardRole(boardRow.role) ? boardRow.role : null;
     return resolveEffectiveRole(workspaceRole, boardRole);
+  }
+
+  private async resolveActor(request: Request, boardId: string): Promise<ActorContext | null | "forbidden"> {
+    const id = request.headers.get("x-craft-user-id");
+    const name = request.headers.get("x-craft-user-name");
+    const email = request.headers.get("x-craft-user-email");
+    const workspaceId = request.headers.get("x-craft-workspace-id");
+    if (id && name && email && workspaceId) {
+      const role = this.resolveRole(id, workspaceId);
+      if (!role) return "forbidden";
+      return {
+        user: { id, name, email, workspaceId },
+        boardId,
+        role,
+        shareMode: false,
+        shareLinkId: null,
+      };
+    }
+
+    const shareToken = request.headers.get("x-craft-share-token");
+    if (shareToken && isShareToken(shareToken)) {
+      const tokenHash = await hashShareToken(shareToken);
+      const row = this.ctx.storage.sql
+        .exec<ShareRow>("SELECT * FROM share_links WHERE token_hash = ?", tokenHash)
+        .toArray()[0];
+      if (!row) return null;
+      if (!isShareLinkActive({ expiresAt: row.expires_at, revoked: row.revoked === 1 })) {
+        return null;
+      }
+      return {
+        user: {
+          id: `share:${row.id}`,
+          name: "Shared Reviewer",
+          email: "",
+          workspaceId: DEFAULT_WORKSPACE_ID,
+        },
+        boardId,
+        role: "viewer",
+        shareMode: true,
+        shareLinkId: row.id,
+      };
+    }
+
+    return null;
+  }
+
+  private isShareLinkStillActive(shareLinkId: string): boolean {
+    const row = this.ctx.storage.sql
+      .exec<Pick<ShareRow, "expires_at" | "revoked">>(
+        "SELECT expires_at, revoked FROM share_links WHERE id = ?",
+        shareLinkId,
+      )
+      .toArray()[0];
+    return isShareLinkActive(
+      row ? { expiresAt: row.expires_at, revoked: row.revoked === 1 } : null,
+    );
+  }
+
+  private async verifyApprovedPackage(
+    packageName: string,
+    version: string,
+  ): Promise<VerifiedPackage | null> {
+    const exportsMap = this.ctx.exports as unknown as { ComponentRegistry?: RegistryNamespace };
+    const registryNs = exportsMap.ComponentRegistry;
+    if (!registryNs) return null;
+    const stub = registryNs.get(registryNs.idFromName(REGISTRY_ROOM_NAME));
+    const url = new URL("https://registry.internal/internal/verify");
+    url.searchParams.set("packageName", packageName);
+    url.searchParams.set("version", version);
+    const response = await stub.fetch(new Request(url.toString()));
+    if (!response.ok) return null;
+    const body = (await response.json()) as VerifiedPackage;
+    return body.approved ? body : null;
+  }
+
+  private async authorizeAndStampOperation(
+    op: Operation,
+  ): Promise<{ ok: true; op: Operation } | { ok: false; code: string; message: string; status: number }> {
+    if (op.type === "add-instance") {
+      const verified = await this.verifyApprovedPackage(
+        op.instance.packageName,
+        op.instance.packageVersion,
+      );
+      if (!verified) {
+        return {
+          ok: false,
+          code: "PACKAGE_NOT_APPROVED",
+          message: `Package ${op.instance.packageName}@${op.instance.packageVersion} is not approved`,
+          status: 403,
+        };
+      }
+      return {
+        ok: true,
+        op: {
+          ...op,
+          instance: {
+            ...op.instance,
+            tagName: verified.tagName,
+            bundleUrl: verified.bundleUrl,
+            integrity: verified.integrity,
+          },
+        },
+      };
+    }
+    if (op.type === "upgrade-instance") {
+      const verified = await this.verifyApprovedPackage(op.packageName, op.packageVersion);
+      if (!verified) {
+        return {
+          ok: false,
+          code: "PACKAGE_NOT_APPROVED",
+          message: `Package ${op.packageName}@${op.packageVersion} is not approved`,
+          status: 403,
+        };
+      }
+      return {
+        ok: true,
+        op: {
+          ...op,
+          tagName: verified.tagName,
+          bundleUrl: verified.bundleUrl,
+          integrity: verified.integrity,
+          presentCritiqueIds: verified.critiqueIds,
+        },
+      };
+    }
+    return { ok: true, op };
   }
 
   private readOperationsSince(sinceRevision: number): {
@@ -336,14 +527,15 @@ export class BoardRoom extends DurableObject<unknown> {
   }
 
   async fetch(request: Request): Promise<Response> {
-    const actor = readActorFromRequest(request);
-    if (!actor) return noStoreJson({ error: "Authentication required" }, 401);
-
-    const role = this.resolveRole(actor.user.id, actor.user.workspaceId);
-    if (!role) return noStoreJson({ error: "Forbidden", code: "FORBIDDEN" }, 403);
-
     const url = new URL(request.url);
-    const subpath = parseSubpath(url.pathname);
+    const { boardId: pathBoardId, subpath } = parseBoardPath(url.pathname);
+    const boardId = request.headers.get("x-craft-board-id") || pathBoardId;
+
+    const actor = await this.resolveActor(request, boardId);
+    if (actor === null) return noStoreJson({ error: "Authentication required" }, 401);
+    if (actor === "forbidden") return noStoreJson({ error: "Forbidden", code: "FORBIDDEN" }, 403);
+
+    const { role, shareMode, shareLinkId } = actor;
 
     if (subpath === "" || subpath === "/snapshot") {
       if (request.headers.get("Upgrade")?.toLowerCase() === "websocket") {
@@ -358,6 +550,7 @@ export class BoardRoom extends DurableObject<unknown> {
           userName: actor.user.name,
           workspaceId: actor.user.workspaceId,
           role,
+          shareLinkId,
           presence: null,
           lastPresenceAt: 0,
         };
@@ -365,7 +558,7 @@ export class BoardRoom extends DurableObject<unknown> {
         server.serializeAttachment(attachment);
 
         const snap = this.snapshot(actor.boardId, actor.user.workspaceId);
-        const members = this.listMembers(actor.user.workspaceId);
+        const members = shareMode ? [] : this.listMembers(actor.user.workspaceId);
         const presence = this.collectActivePresence(Date.now());
         this.safeSend(server, {
           type: "snapshot",
@@ -376,6 +569,7 @@ export class BoardRoom extends DurableObject<unknown> {
           actor: actor.user,
           members,
           presence,
+          shareMode,
         });
 
         const since = parseNonNegativeInt(url.searchParams.get("since"));
@@ -401,8 +595,9 @@ export class BoardRoom extends DurableObject<unknown> {
         revision: snap.revision,
         role,
         actor: actor.user,
-        members: this.listMembers(actor.user.workspaceId),
+        members: shareMode ? [] : this.listMembers(actor.user.workspaceId),
         presence: this.collectActivePresence(Date.now()),
+        shareMode,
       } satisfies RoomMessage);
     }
 
@@ -436,9 +631,10 @@ export class BoardRoom extends DurableObject<unknown> {
         if (!parsed || typeof parsed !== "object") {
           return noStoreJson({ error: "Malformed JSON", code: "INVALID_JSON" }, 400);
         }
-        const candidate = "op" in (parsed as Record<string, unknown>)
-          ? (parsed as Record<string, unknown>).op
-          : parsed;
+        const candidate =
+          "op" in (parsed as Record<string, unknown>)
+            ? (parsed as Record<string, unknown>).op
+            : parsed;
         if (!isOperation(candidate)) {
           return noStoreJson({ error: "Invalid operation", code: "INVALID_OPERATION" }, 400);
         }
@@ -448,7 +644,11 @@ export class BoardRoom extends DurableObject<unknown> {
             403,
           );
         }
-        const result = this.persistOperation(candidate, actor.user, actor.boardId);
+        const verified = await this.authorizeAndStampOperation(candidate);
+        if (!verified.ok) {
+          return noStoreJson({ error: verified.message, code: verified.code }, verified.status);
+        }
+        const result = this.persistOperation(verified.op, actor.user, actor.boardId);
         const appliedMessage: RoomMessage = {
           type: "applied",
           schemaVersion: OPERATION_SCHEMA_VERSION,
@@ -467,6 +667,9 @@ export class BoardRoom extends DurableObject<unknown> {
     }
 
     if (subpath === "/members") {
+      if (shareMode) {
+        return noStoreJson({ error: "Forbidden", code: "FORBIDDEN" }, 403);
+      }
       if (request.method === "GET") {
         return noStoreJson({ members: this.listMembers(actor.user.workspaceId), role });
       }
@@ -507,7 +710,7 @@ export class BoardRoom extends DurableObject<unknown> {
         const updatedSelfRole = this.resolveRole(actor.user.id, actor.user.workspaceId) ?? role;
         for (const peer of this.ctx.getWebSockets()) {
           const att = this.getAttachment(peer);
-          if (!att) continue;
+          if (!att || att.shareLinkId) continue;
           const peerRole = this.resolveRole(att.userId, att.workspaceId);
           if (!peerRole) {
             this.broadcast({ type: "presence-left", clientId: att.clientId }, peer);
@@ -526,6 +729,61 @@ export class BoardRoom extends DurableObject<unknown> {
       return noStoreJson({ error: "Method not allowed" }, 405);
     }
 
+    if (subpath === "/share-links") {
+      if (shareMode || !canCreateShareLinks(role)) {
+        return noStoreJson({ error: "Forbidden", code: "FORBIDDEN" }, 403);
+      }
+      if (request.method === "GET") {
+        return noStoreJson({ shareLinks: this.listShareLinks() });
+      }
+      if (request.method === "POST") {
+        const snap = this.snapshot(actor.boardId, actor.user.workspaceId);
+        const linkId = crypto.randomUUID();
+        const shareToken = `${crypto.randomUUID().replaceAll("-", "")}${crypto.randomUUID().replaceAll("-", "")}`;
+        const tokenHash = await hashShareToken(shareToken);
+        const now = Date.now();
+        const expiresAt = now + DEFAULT_SHARE_TTL_MS;
+        this.ctx.storage.sql.exec(
+          "INSERT INTO share_links (id, token_hash, created_by, created_at, expires_at, revoked, pinned_revision) VALUES (?, ?, ?, ?, ?, 0, ?)",
+          linkId,
+          tokenHash,
+          actor.user.id,
+          now,
+          expiresAt,
+          snap.revision,
+        );
+        return noStoreJson(
+          {
+            id: linkId,
+            shareToken,
+            expiresAt,
+            pinnedRevision: snap.revision,
+            url: buildShareUrl(url.origin, actor.boardId, shareToken),
+          },
+          201,
+        );
+      }
+      return noStoreJson({ error: "Method not allowed" }, 405);
+    }
+
+    const deleteShareMatch = /^\/share-links\/([^/]+)$/.exec(subpath);
+    if (deleteShareMatch) {
+      if (request.method !== "DELETE") return noStoreJson({ error: "Method not allowed" }, 405);
+      if (shareMode || !canManageMembers(role)) {
+        return noStoreJson({ error: "Only board owners can revoke share links", code: "FORBIDDEN" }, 403);
+      }
+      const linkId = deleteShareMatch[1];
+      this.ctx.storage.sql.exec("UPDATE share_links SET revoked = 1 WHERE id = ?", linkId);
+      for (const peer of this.ctx.getWebSockets()) {
+        const att = this.getAttachment(peer);
+        if (att?.shareLinkId === linkId) {
+          this.broadcast({ type: "presence-left", clientId: att.clientId }, peer);
+          try { peer.close(4003, "Share link revoked"); } catch { /* already closed */ }
+        }
+      }
+      return noStoreJson({ ok: true });
+    }
+
     return noStoreJson({ error: "Not found" }, 404);
   }
 
@@ -534,7 +792,7 @@ export class BoardRoom extends DurableObject<unknown> {
       this.safeSend(socket, {
         type: "error",
         code: "PAYLOAD_TOO_LARGE",
-        message: "Message must be UTF-8 text under 16 KB",
+        message: "Message must be UTF-8 text under 32 KB",
       });
       return;
     }
@@ -560,7 +818,13 @@ export class BoardRoom extends DurableObject<unknown> {
       return;
     }
 
-    const role = this.resolveRole(attachment.userId, attachment.workspaceId);
+    let role: BoardRole | null;
+    if (attachment.shareLinkId) {
+      role = this.isShareLinkStillActive(attachment.shareLinkId) ? "viewer" : null;
+    } else {
+      role = this.resolveRole(attachment.userId, attachment.workspaceId);
+    }
+
     if (!role) {
       this.safeSend(socket, {
         type: "error",
@@ -660,13 +924,23 @@ export class BoardRoom extends DurableObject<unknown> {
         });
         return;
       }
+      const verified = await this.authorizeAndStampOperation(data.op);
+      if (!verified.ok) {
+        this.safeSend(socket, {
+          type: "error",
+          code: verified.code,
+          message: verified.message,
+          opId: data.op.id,
+        });
+        return;
+      }
       const actor: AuthUser = {
         id: attachment.userId,
         name: attachment.userName,
         email: "",
         workspaceId: attachment.workspaceId,
       };
-      const result = this.persistOperation(data.op, actor, attachment.boardId);
+      const result = this.persistOperation(verified.op, actor, attachment.boardId);
       const message: RoomMessage = {
         type: "applied",
         schemaVersion: OPERATION_SCHEMA_VERSION,
@@ -729,13 +1003,5 @@ export class BoardRoom extends DurableObject<unknown> {
         }
       }
     }
-  }
-}
-
-function safeJsonParse(raw: string): unknown {
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return null;
   }
 }
