@@ -1,10 +1,11 @@
-import { defineConfig } from "cf/config";
+import { defineConfig, exports } from "cf/config";
 
 export default defineConfig({
   worker: {
     name: "craft-and-critique",
-    entrypoint: "virtual:solid-ssr-handler",
+    entrypoint: "./src/worker.ts",
     compatibilityDate: "2026-12-20",
     compatibilityFlags: ["nodejs_compat"],
+    exports: { BoardRoom: exports.durableObject({ storage: "sqlite" }) },
   },
 });
