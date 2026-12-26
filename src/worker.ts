@@ -1,22 +1,159 @@
 import app from "virtual:solid-ssr-handler";
+import {
+  buildSessionCookie,
+  clearSessionCookie,
+  extractAuthToken,
+  findSeededUser,
+  isLocalDevRequest,
+  resolveSigningSecret,
+  signSessionToken,
+  verifySessionToken,
+} from "./lib/auth";
+import { SEEDED_MEMBERS } from "./lib/permissions";
 export { BoardRoom } from "./room";
 
-type RoomNamespace = { idFromName(name: string): unknown; get(id: unknown): { fetch(request: Request): Promise<Response> } };
+type RoomNamespace = {
+  idFromName(name: string): unknown;
+  get(id: unknown): { fetch(request: Request): Promise<Response> };
+};
+type WorkerEnv = {
+  SESSION_SECRET?: string;
+  AUTH0_DOMAIN?: string;
+  AUTH0_AUDIENCE?: string;
+};
 type WorkerContext = { exports: { BoardRoom: RoomNamespace } };
 
-export default {
-  async fetch(request: Request, env: unknown, ctx: WorkerContext): Promise<Response> {
-    const url = new URL(request.url);
-    if (url.pathname.startsWith("/api/boards/")) {
-      const boardId = url.pathname.slice("/api/boards/".length);
-      if (!/^[a-zA-Z0-9_-]{1,80}$/.test(boardId)) return new Response("Invalid board ID", { status: 400 });
-      // OAuth is intentionally deferred. The development room is unavailable on deployed domains.
-      if (!(import.meta.env.DEV && ["localhost", "127.0.0.1"].includes(url.hostname))) {
-        return Response.json({ error: "Auth0 board access is not configured" }, { status: 401 });
-      }
-      const room = ctx.exports.BoardRoom;
-      return room.get(room.idFromName(boardId)).fetch(request);
+const BOARD_ID_PATTERN = /^[a-zA-Z0-9_-]{1,80}$/;
+
+function parseBoardPath(pathname: string): { boardId: string; subpath: string } | null {
+  if (!pathname.startsWith("/api/boards/")) return null;
+  const rest = pathname.slice("/api/boards/".length);
+  const slashIndex = rest.indexOf("/");
+  if (slashIndex === -1) return { boardId: rest, subpath: "" };
+  return { boardId: rest.slice(0, slashIndex), subpath: rest.slice(slashIndex) };
+}
+
+function noStoreJson(data: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
+  return Response.json(data, {
+    status,
+    headers: {
+      "Cache-Control": "no-store",
+      ...extraHeaders,
+    },
+  });
+}
+
+async function handleAuthRoute(
+  request: Request,
+  url: URL,
+  env: WorkerEnv | undefined,
+): Promise<Response> {
+  const devAuthEnabled = isLocalDevRequest(import.meta.env.DEV, url.hostname);
+  const secret = resolveSigningSecret(env?.SESSION_SECRET, import.meta.env.DEV, url.hostname);
+  const secure = url.protocol === "https:";
+
+  if (url.pathname === "/api/auth/me") {
+    if (request.method !== "GET") return noStoreJson({ error: "Method not allowed" }, 405);
+    const token = extractAuthToken(request);
+    const user = secret && token ? await verifySessionToken(token, secret) : null;
+    return noStoreJson({
+      authenticated: user !== null,
+      user,
+      devAuthEnabled,
+      ...(devAuthEnabled
+        ? {
+            seededUsers: SEEDED_MEMBERS.map((member) => ({
+              userId: member.userId,
+              name: member.name,
+              email: member.email,
+              role: member.role,
+            })),
+          }
+        : {}),
+    });
+  }
+
+  if (url.pathname === "/api/auth/session") {
+    if (request.method !== "POST") return noStoreJson({ error: "Method not allowed" }, 405);
+    if (!devAuthEnabled || !secret) {
+      return noStoreJson({ error: "Auth0 authentication is required in production" }, 401);
     }
+    let body: { email?: unknown; userId?: unknown };
+    try {
+      const text = await request.text();
+      if (text.length > 4096) return noStoreJson({ error: "Payload too large" }, 413);
+      body = JSON.parse(text) as { email?: unknown; userId?: unknown };
+    } catch {
+      return noStoreJson({ error: "Invalid JSON body" }, 400);
+    }
+    const identifier =
+      typeof body.userId === "string"
+        ? body.userId
+        : typeof body.email === "string"
+          ? body.email
+          : "";
+    const user = findSeededUser(identifier);
+    if (!user) return noStoreJson({ error: "Unknown development user" }, 400);
+    const token = await signSessionToken(user, secret);
+    return noStoreJson(
+      { user, token },
+      200,
+      { "Set-Cookie": buildSessionCookie(token, secure) },
+    );
+  }
+
+  if (url.pathname === "/api/auth/logout") {
+    if (request.method !== "POST") return noStoreJson({ error: "Method not allowed" }, 405);
+    return noStoreJson(
+      { ok: true },
+      200,
+      { "Set-Cookie": clearSessionCookie(secure) },
+    );
+  }
+
+  return noStoreJson({ error: "Not found" }, 404);
+}
+
+export default {
+  async fetch(request: Request, env: WorkerEnv, ctx: WorkerContext): Promise<Response> {
+    const url = new URL(request.url);
+
+    if (url.pathname.startsWith("/api/auth/")) {
+      return handleAuthRoute(request, url, env);
+    }
+
+    const parsed = parseBoardPath(url.pathname);
+    if (parsed) {
+      if (!BOARD_ID_PATTERN.test(parsed.boardId)) {
+        return noStoreJson({ error: "Invalid board ID" }, 400);
+      }
+      if (!["", "/snapshot", "/operations", "/members"].includes(parsed.subpath)) {
+        return noStoreJson({ error: "Not found" }, 404);
+      }
+      const secret = resolveSigningSecret(env?.SESSION_SECRET, import.meta.env.DEV, url.hostname);
+      if (!secret) {
+        return noStoreJson({ error: "Auth0 board access is not configured" }, 401);
+      }
+      const token = extractAuthToken(request);
+      const user = await verifySessionToken(token, secret);
+      if (!user) {
+        return noStoreJson({ error: "Authentication required" }, 401);
+      }
+      const headers = new Headers(request.headers);
+      for (const key of [...headers.keys()]) {
+        if (key.toLowerCase().startsWith("x-craft-")) headers.delete(key);
+      }
+      headers.set("x-craft-user-id", user.id);
+      headers.set("x-craft-user-name", user.name);
+      headers.set("x-craft-user-email", user.email);
+      headers.set("x-craft-workspace-id", user.workspaceId);
+      headers.set("x-craft-board-id", parsed.boardId);
+
+      const forwarded = new Request(request, { headers });
+      const room = ctx.exports.BoardRoom;
+      return room.get(room.idFromName(parsed.boardId)).fetch(forwarded);
+    }
+
     return app.fetch(request, env, ctx);
   },
 };

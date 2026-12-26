@@ -5,7 +5,7 @@ export default defineConfig({
     include: ["tests/unit/**/*.test.ts"],
     coverage: {
       provider: "v8",
-      include: ["src/lib/protocol.ts"],
+      include: ["src/lib/**/*.ts"],
       reporter: ["text", "html"],
       thresholds: { lines: 100, functions: 100, statements: 100, branches: 100 },
     },

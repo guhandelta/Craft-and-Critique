@@ -7,5 +7,9 @@ export default defineConfig({
     compatibilityDate: "2026-12-20",
     compatibilityFlags: ["nodejs_compat"],
     exports: { BoardRoom: exports.durableObject({ storage: "sqlite" }) },
+    observability: {
+      enabled: true,
+      traces: { enabled: true },
+    },
   },
 });
