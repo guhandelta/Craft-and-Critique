@@ -1,0 +1,23 @@
+{
+  "name": "craft-and-critique",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node --experimental-strip-types ./node_modules/vite/bin/vite.js --host 127.0.0.1",
+    "build": "node --experimental-strip-types ./node_modules/vite/bin/vite.js build",
+    "preview": "node --experimental-strip-types ./node_modules/vite/bin/vite.js preview --host 127.0.0.1",
+    "check": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@solidjs/web": "^2.0.6",
+    "solid-js": "^2.0.6"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "^2.0.1",
+    "@solidjs/vite-plugin": "^3.0.1",
+    "cf": "^0.15.0",
+    "typescript": "^5.9.0",
+    "vite": "^8.0.0",
+    "wrangler": "^4.0.0"
+  }
+}
