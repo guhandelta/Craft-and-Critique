@@ -60,3 +60,7 @@ Open `http://127.0.0.1:5173/` in two browser contexts and sign in as two seeded 
 ## Verification
 
 See [TESTING.md](./TESTING.md) for the full unit and Playwright E2E test matrix, measured 100% coverage details, and remaining post-v0.2 release gates.
+
+## Work plan
+
+See [PLAN.md](./PLAN.md) for the v0.2 scope, verified status, remaining release gates, and next milestones.
