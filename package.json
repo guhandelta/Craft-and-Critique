@@ -8,7 +8,9 @@
     "preview": "node --experimental-strip-types ./node_modules/vite/bin/vite.js preview --host 127.0.0.1",
     "check": "tsc --noEmit",
     "test:unit": "vitest run --coverage",
-    "test:e2e": "playwright test",
+    "test:e2e": "playwright test --project=chromium",
+    "test:e2e:browsers": "playwright test tests/e2e/component-behavior.spec.ts --project=chromium --project=firefox --project=webkit",
+    "test:recovery": "node scripts/recovery-drill.mjs",
     "verify": "npm run check && npm run test:unit && npm run test:e2e && npm run build"
   },
   "dependencies": {

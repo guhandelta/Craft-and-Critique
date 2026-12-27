@@ -1,9 +1,9 @@
-import { isCheckFinding, type CheckFinding } from "./checks";
+import { isCheckFinding, migrateFinding, type CheckFinding } from "./checks";
 
-export const BOARD_SCHEMA_VERSION = 3;
+export const BOARD_SCHEMA_VERSION = 4;
 export const INSTANCE_SCHEMA_VERSION = 2;
 export const PIN_SCHEMA_VERSION = 3;
-export const OPERATION_SCHEMA_VERSION = 3;
+export const OPERATION_SCHEMA_VERSION = 4;
 
 export const MIN_INSTANCE_WIDTH = 240;
 export const MAX_INSTANCE_WIDTH = 600;
@@ -307,6 +307,29 @@ export function migrateBoard(
       ...structuredClone(raw),
       id: boardId,
       workspaceId,
+    };
+  }
+  if (isRecord(raw) && raw.schemaVersion === 3 && Array.isArray(raw.instances)) {
+    const base = createInitialBoard(boardId, workspaceId);
+    const title = isNonEmptyString(raw.title, 160) ? raw.title : base.title;
+    const instances = raw.instances.filter(isComponentInstance);
+    const finalInstances = instances.length > 0 ? structuredClone(instances) : base.instances;
+    const pins = Array.isArray(raw.pins) ? raw.pins.filter(isPin).map((p) => structuredClone(p)) : [];
+    const findings: CheckFinding[] = [];
+    if (Array.isArray(raw.findings)) {
+      for (const entry of raw.findings) {
+        const migrated = migrateFinding(entry);
+        if (migrated) findings.push(migrated);
+      }
+    }
+    return {
+      schemaVersion: BOARD_SCHEMA_VERSION,
+      id: boardId,
+      workspaceId,
+      title,
+      instances: finalInstances,
+      pins,
+      findings,
     };
   }
   if (isRecord(raw) && raw.schemaVersion === 2 && Array.isArray(raw.instances)) {

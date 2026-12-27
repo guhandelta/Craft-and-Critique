@@ -1,28 +1,30 @@
 # Craft & Critique work plan
 
-## Current milestone: `feat(v0.5)` — Review beta
+## Current milestone: `feat(v1.0)` — Team-ready release
 
-**Goal:** deliver the versioned component manifest & immutable publication registry, recursive open Shadow Root inspection with reattachment, transform-aware coordinate alignment across pan/zoom/scroll/resize, automated checks with persisted findings, and server-enforced revocable read-only share links.
+**Goal:** harden collaboration, conflict resolution, recovery, access isolation, auditability, component reliability, queued/deduplicated check quality, lazy preview mounting, and release operations on top of v0.5.
 
-**Status (verified locally):** implemented and passing `npm run verify` — **11 unit test suites (66 tests, 100% statements/branches/functions/lines across all 12 `src/lib/**/*.ts` modules)**, **5 Playwright E2E tests** (including the full v0.5 exit gate), strict TypeScript checking, and the production Cloudflare Workers build.
+**Status (verified locally):** implemented and passing `npm run verify` and `npm run test:recovery` — **19 unit test suites (82 tests, 100% statements/branches/functions/lines across all 20 `src/lib/**/*.ts` modules)**, **7 Chromium Playwright E2E tests**, **WebKit component-behavior E2E pass** (`webkit-2370/pw_run.sh`), automated DO room-restart & restore drill, strict TypeScript checking, and production Cloudflare Workers build. See [BETA_CHECKLIST.md](./BETA_CHECKLIST.md) for the full 8-gate release-candidate scorecard.
 
-### Delivered scope
+### Delivered scope across milestones
 
-| Workstream | Implemented behavior | Acceptance evidence |
-| --- | --- | --- |
-| Manifest & publication registry | SQLite `ComponentRegistry` DO, 12 publication checks (Solid/DS compat, allowlisted deps, unsafe globals, mount/unmount, overlays, focus, keyboard, viewport units, fonts/CSS properties, cleanup), SHA-256 integrity, `409` immutability & tag-conflict guards | `registry.test.ts` + E2E rejection (`422`), bundle `403`, HTTP/WS mount refusal (`PACKAGE_NOT_APPROVED`), and `409` immutability |
-| Immutable bundles & upgrades | Dynamic ESM loading from `/api/packages/<pkg>/<version>/bundle.js` with `immutable` caching, side-by-side `1.0.0` / `2.0.0` rendering, exact version recorded per instance | E2E place/upgrade flow + cache-control header assertions |
-| Nested Shadow DOM & reattachment | Recursive open Shadow Root target walker (`MAX_SHADOW_DEPTH = 16`), hierarchical `targetPath` from `composedPath()`, missing-target flagging on upgrades, and interactive reattachment | `inspector.test.ts` + E2E `card › status-pill › pill-label` inspection and `eyebrow` → `badge` reattachment |
-| Coordinate transforms | Screen ↔ board ↔ artboard math matching `scale(zoom) translate(panX, panY)`, Space+drag pan (yielding to inputs/buttons/artboards), zoom, scroll, and ResizeObserver updates | `coordinates.test.ts` + E2E `< 8px` pin alignment across resize, zoom (`120%`), pan, and scroll |
-| Checks & persisted findings | WCAG 2.1 `text-contrast`, `accessible-name`, `keyboard-focus`, `horizontal-overflow`, and `token-deviation` evaluators persisted via `record-findings` with version, width, theme, state, target, measured, and rule | `checks.test.ts` + E2E Checks tab persisting findings across refresh and share links |
-| Server-enforced share links | SHA-256-hashed, expiring, revocable `share_links` table in `BoardRoom`; anonymous read-only HTTP/WS access (`role = "viewer"`, no member email leak); immediate `401` and socket close on revoke | `share.test.ts` + E2E incognito share load, refresh, `403` guest edit refusal, and `401` after revocation |
-| v0.2 collaboration foundations | Versioned v3 schemas + v1/v2 auto-migration, `owner`/`editor`/`commenter`/`viewer` enforcement, revision replay, `localStorage` temporary unsent-edit buffer, transient cursor & selection presence with 15s expiry | All v0.2 unit & E2E suites updated and passing |
+- **v0.1:** SolidStart + Cloudflare Workers SQLite Durable Object room prototype with WebSocket sync and Shadow DOM artboard.
+- **v0.2:** Versioned schemas, workspace/board roles (`owner`, `editor`, `commenter`, `viewer`), ordered revision replay, `localStorage` temporary unsent-edit buffer, and transient cursor/selection presence with 15s expiry.
+- **v0.5:** SQLite `ComponentRegistry` DO, 12 publication checks, immutable bundle URLs, nested open Shadow Root inspection + reattachment, transform-aware coordinate alignment across pan/zoom/scroll/resize, automated checks with persisted findings, and server-enforced revocable read-only share links.
+- **v1.0:**
+  - Deterministic concurrent edit ordering (`baseRevision`, `server-order-lww`, `delete-wins`) with conflict notices.
+  - Revision history (`board_snapshots`, capped at 200), forward restore, SHA-256 checksummed JSON export/import with tamper rejection, and soft board deletion (`410 Gone`).
+  - Audit logging (`audit_log` on both `BoardRoom` and `ComponentRegistry`), structured telemetry & room metrics (`GET /metrics`), sliding-window rate limiting (`429 RATE_LIMITED`), and reconnect-loop detection.
+  - Tightened share-link isolation (pinned approved packages only; `403` on unpinned/unpublished bundles and ops endpoints; no member email exposure).
+  - Compatibility matrix (`GET /api/compatibility`), expanded publication checks (closed Shadow Root, unreviewed top-layer, positive `tabindex`, outside-click `composedPath()`, undeclared `@property`), recoverable error state with retry, and explicit upgrade detached-pin preview.
+  - Concurrency-capped non-blocking check queue (`createCheckQueue(2)`), rule coverage/limits catalog, deduplicated `v2` findings with resolve/dismiss reasons preserved across re-runs, lazy `IntersectionObserver` preview mounting, performance budgets, trackpad pinch-zoom, and keyboard shortcuts.
+  - Operations & recovery runbook in [OPS.md](./OPS.md).
 
-### Release gates still open toward v1.0
+### External rollout gates before broad team GA
 
-1. **Auth0 production identity:** replace dev-only seeded sessions with Auth0 Authorization Code + PKCE and Worker-side JWKS token verification mapping Auth0 subjects to workspace membership.
-2. **Prepublication browser sandbox runner:** execute submitted packages in a controlled CI browser session with CPU/memory budgets and mount/unmount leak detection (supplementing v0.5's static/contract checks).
-3. **Staging migration rehearsal & rollback:** rehearse v0.1/v0.2 → v0.5 schema upgrades against backed-up staging Durable Object rooms.
-4. **Operational & cross-browser pass:** run long-disconnect, concurrent-edit, DO restart, and dense-board load tests, plus Firefox and WebKit Playwright coverage alongside Chromium.
+1. Provision Auth0 tenant/API with Authorization Code + PKCE and Worker-side JWKS verification (replacing dev-only seeded sessions on deployed hosts).
+2. Complete staging migration rehearsal and backup/rollback drill with real stored Durable Object rooms.
+3. Run controlled headless-browser CPU/memory publication checks for hanging loops/leaks and cross-browser E2E passes on Firefox and WebKit alongside Chromium.
+4. Complete limited beta with target design/dev teams and address repeated workflow feedback.
 
-See [README.md](./README.md) for current architecture and endpoints, and [TESTING.md](./TESTING.md) for the full test matrix.
+See [README.md](./README.md), [TESTING.md](./TESTING.md), and [OPS.md](./OPS.md) for full details.

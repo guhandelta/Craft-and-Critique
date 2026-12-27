@@ -3,11 +3,15 @@ import {
   BOARD_ROLES,
   canCommentOnBoard,
   canCreateShareLinks,
+  canDeleteBoard,
   canEditBoard,
+  canExportBoard,
   canManageMembers,
   canPerformOperation,
   canPublishPackages,
   canReadBoard,
+  canViewAudit,
+  canViewMetrics,
   isBoardRole,
   resolveEffectiveRole,
   SEEDED_MEMBERS,
@@ -28,6 +32,8 @@ const ALL_OPS: OperationType[] = [
   "resolve-pin",
   "reattach-pin",
   "record-findings",
+  "triage-finding",
+  "restore-snapshot",
   "reset",
 ];
 
@@ -65,6 +71,15 @@ describe("permissions and roles", () => {
     expect(canCreateShareLinks("owner")).toBe(true);
     expect(canCreateShareLinks("editor")).toBe(true);
     expect(canCreateShareLinks("viewer")).toBe(false);
+    expect(canExportBoard("owner")).toBe(true);
+    expect(canExportBoard("editor")).toBe(true);
+    expect(canExportBoard("commenter")).toBe(false);
+    expect(canDeleteBoard("owner")).toBe(true);
+    expect(canDeleteBoard("editor")).toBe(false);
+    expect(canViewAudit("owner")).toBe(true);
+    expect(canViewAudit("editor")).toBe(false);
+    expect(canViewMetrics("owner")).toBe(true);
+    expect(canViewMetrics("viewer")).toBe(false);
   });
 
   it("enforces operation matrix across all roles", () => {
@@ -73,46 +88,21 @@ describe("permissions and roles", () => {
       expect(canPerformOperation("viewer", { type: opType })).toBe(false);
       expect(canPerformOperation("editor", { type: opType })).toBe(true);
       expect(canPerformOperation("owner", { type: opType })).toBe(true);
-      const commenterAllowed = ["add-pin", "reply-pin", "resolve-pin", "reattach-pin"].includes(opType);
+      const commenterAllowed = ["add-pin", "reply-pin", "resolve-pin", "reattach-pin", "triage-finding"].includes(opType);
       expect(canPerformOperation("commenter", { type: opType })).toBe(commenterAllowed);
     }
   });
 
   it("protects the last owner during member role changes", () => {
     const members: MemberSummary[] = [
-      {
-        userId: "u1",
-        name: "Ada",
-        email: "ada@craft.dev",
-        workspaceRole: "owner",
-        boardRole: null,
-        effectiveRole: "owner",
-      },
-      {
-        userId: "u2",
-        name: "Grace",
-        email: "grace@craft.dev",
-        workspaceRole: "editor",
-        boardRole: null,
-        effectiveRole: "editor",
-      },
+      { userId: "u1", name: "Ada", email: "ada@craft.dev", workspaceRole: "owner", boardRole: null, effectiveRole: "owner" },
+      { userId: "u2", name: "Grace", email: "grace@craft.dev", workspaceRole: "editor", boardRole: null, effectiveRole: "editor" },
     ];
-    expect(validateMemberRoleChange(members, "missing", "viewer")).toEqual({
-      ok: false,
-      reason: "Member not found",
-    });
-    expect(validateMemberRoleChange(members, "u1", "editor")).toEqual({
-      ok: false,
-      reason: "Cannot remove or demote the last board owner",
-    });
+    expect(validateMemberRoleChange(members, "missing", "viewer")).toEqual({ ok: false, reason: "Member not found" });
+    expect(validateMemberRoleChange(members, "u1", "editor")).toEqual({ ok: false, reason: "Cannot remove or demote the last board owner" });
     expect(validateMemberRoleChange(members, "u1", "remove").ok).toBe(false);
     expect(validateMemberRoleChange(members, "u1", "owner")).toEqual({ ok: true });
     expect(validateMemberRoleChange(members, "u2", "owner")).toEqual({ ok: true });
-
-    const twoOwners: MemberSummary[] = [
-      members[0],
-      { ...members[1], effectiveRole: "owner" },
-    ];
-    expect(validateMemberRoleChange(twoOwners, "u1", "editor")).toEqual({ ok: true });
+    expect(validateMemberRoleChange([members[0], { ...members[1], effectiveRole: "owner" }], "u1", "editor")).toEqual({ ok: true });
   });
 });

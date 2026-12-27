@@ -23,6 +23,7 @@ export type ComponentManifest = {
   tokenInputs: string[];
   fonts: string[];
   cssProperties: string[];
+  capabilities?: string[];
   entrySource: string;
 };
 
@@ -198,7 +199,10 @@ export function isComponentManifest(input: unknown): input is ComponentManifest 
   ) {
     return false;
   }
-  return Object.values(input.dependencies).every((value) => typeof value === "string");
+  return (
+    Object.values(input.dependencies).every((value) => typeof value === "string") &&
+    (input.capabilities === undefined || isStringArray(input.capabilities, 20, 60))
+  );
 }
 
 function isValidDepRange(range: string): boolean {
@@ -259,8 +263,10 @@ export function runPublicationChecks(manifest: ComponentManifest, nowMs = Date.n
   });
 
   const missingCritiqueIds = manifest.critiqueIds.filter((id) => !src.includes(id));
+  const usesClosedShadow = /attachShadow\s*\(\s*\{\s*mode\s*:\s*["']closed["']\s*\}\s*\)/.test(src);
   const hasMountContract =
     /attachShadow\s*\(\s*\{\s*mode\s*:\s*["']open["']\s*\}\s*\)/.test(src) &&
+    !usesClosedShadow &&
     src.includes("connectedCallback") &&
     src.includes("customElements.define") &&
     missingCritiqueIds.length === 0;
@@ -269,9 +275,11 @@ export function runPublicationChecks(manifest: ComponentManifest, nowMs = Date.n
     passed: hasMountContract,
     message: hasMountContract
       ? "Open Shadow Root mount contract and all critique IDs verified"
-      : missingCritiqueIds.length > 0
-        ? `Missing critique IDs in entrySource: ${missingCritiqueIds.join(", ")}`
-        : "Entry must attach an open Shadow Root, implement connectedCallback, and call customElements.define",
+      : usesClosedShadow
+        ? "Closed Shadow Roots are not allowed without an approved contract"
+        : missingCritiqueIds.length > 0
+          ? `Missing critique IDs in entrySource: ${missingCritiqueIds.join(", ")}`
+          : "Entry must attach an open Shadow Root, implement connectedCallback, and call customElements.define",
   });
 
   const hasUnmount = src.includes("disconnectedCallback");
@@ -283,31 +291,45 @@ export function runPublicationChecks(manifest: ComponentManifest, nowMs = Date.n
       : "Missing disconnectedCallback for safe unmounting",
   });
 
-  const escapesOverlay = /\bdocument\.body\.append/.test(src) || /position\s*:\s*fixed\b/i.test(src);
+  const topLayerReviewed = manifest.capabilities?.includes("top-layer-reviewed") ?? false;
+  const usesUnreviewedTopLayer =
+    !topLayerReviewed && (/\.showModal\s*\(/.test(src) || /\bpopover\s*=/i.test(src));
+  const escapesOverlay =
+    /\bdocument\.body\.append/.test(src) || /position\s*:\s*fixed\b/i.test(src) || usesUnreviewedTopLayer;
   checks.push({
     id: "overlays",
     passed: !escapesOverlay,
     message: !escapesOverlay
       ? "Overlays remain scoped inside the artboard Shadow Root"
-      : "Overlay escapes Shadow Root via document.body.append or position: fixed",
+      : usesUnreviewedTopLayer
+        ? "Top-layer primitive (.showModal / popover) requires top-layer-reviewed capability"
+        : "Overlay escapes Shadow Root via document.body.append or position: fixed",
   });
 
-  const hasFocusStyle = /:focus-visible\b|:focus\b/.test(src);
+  const hasFocusTrapTabindex = /\btabindex\s*=\s*["']?[1-9]/i.test(src);
+  const hasFocusStyle = /:focus-visible\b|:focus\b/.test(src) && !hasFocusTrapTabindex;
   checks.push({
     id: "focus",
     passed: hasFocusStyle,
     message: hasFocusStyle
-      ? "Visible focus styling declared"
-      : "Missing :focus-visible or :focus style rule",
+      ? "Visible focus styling declared with no positive tabindex trap"
+      : hasFocusTrapTabindex
+        ? "Positive tabindex detected (risk of keyboard focus trap)"
+        : "Missing :focus-visible or :focus style rule",
   });
 
-  const hasKeyboard = /<button\b|tabindex=/i.test(src) || /\bkeydown\b/.test(src);
+  const hasOutsideClickTargetBug =
+    /\.contains\s*\(\s*\w+\.target\s*\)/.test(src) && !src.includes("composedPath");
+  const hasKeyboard =
+    (/<button\b|tabindex=/i.test(src) || /\bkeydown\b/.test(src)) && !hasOutsideClickTargetBug;
   checks.push({
     id: "keyboard",
     passed: hasKeyboard,
     message: hasKeyboard
       ? "Semantic interactive controls / keyboard handling detected"
-      : "No semantic interactive control (<button>, tabindex) or keydown handler detected",
+      : hasOutsideClickTargetBug
+        ? "Outside-click handler must use event.composedPath() across Shadow boundaries"
+        : "No semantic interactive control (<button>, tabindex) or keydown handler detected",
   });
 
   const hasViewportUnits = VIEWPORT_UNIT_PATTERN.test(src);
@@ -320,10 +342,13 @@ export function runPublicationChecks(manifest: ComponentManifest, nowMs = Date.n
   });
 
   const hasFontBaseline = /:host\b[\s\S]*?font-family\s*:/.test(src);
-  const badProps = manifest.cssProperties.filter(
+  const declaredProps = new Set(manifest.cssProperties);
+  const cssAtProps = Array.from(src.matchAll(/@property\s+(--[a-zA-Z0-9_-]+)/g)).map((m) => m[1]);
+  const undeclaredAtProps = cssAtProps.filter((prop) => !declaredProps.has(prop));
+  const badProps = [...manifest.cssProperties, ...cssAtProps].filter(
     (prop) => !prop.startsWith("--craft-") && !prop.startsWith("--preview-"),
   );
-  const fontsOk = hasFontBaseline && badProps.length === 0;
+  const fontsOk = hasFontBaseline && badProps.length === 0 && undeclaredAtProps.length === 0;
   checks.push({
     id: "fonts",
     passed: fontsOk,
@@ -331,7 +356,9 @@ export function runPublicationChecks(manifest: ComponentManifest, nowMs = Date.n
       ? "Host font baseline declared and CSS properties are properly scoped"
       : !hasFontBaseline
         ? "Missing explicit font-family baseline on :host"
-        : `Unscoped CSS properties: ${badProps.join(", ")}`,
+        : undeclaredAtProps.length > 0
+          ? `Undeclared @property definitions: ${undeclaredAtProps.join(", ")}`
+          : `Unscoped CSS properties: ${badProps.join(", ")}`,
   });
 
   const listenersPaired = !src.includes("addEventListener") || src.includes("removeEventListener");

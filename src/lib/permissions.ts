@@ -40,6 +40,8 @@ export type OperationType =
   | "resolve-pin"
   | "reattach-pin"
   | "record-findings"
+  | "triage-finding"
+  | "restore-snapshot"
   | "reset";
 
 const COMMENTER_OPS: ReadonlySet<OperationType> = new Set([
@@ -47,6 +49,7 @@ const COMMENTER_OPS: ReadonlySet<OperationType> = new Set([
   "reply-pin",
   "resolve-pin",
   "reattach-pin",
+  "triage-finding",
 ]);
 
 export function isBoardRole(value: unknown): value is BoardRole {
@@ -82,6 +85,22 @@ export function canPublishPackages(role: BoardRole | null): boolean {
 
 export function canCreateShareLinks(role: BoardRole | null): boolean {
   return role === "owner" || role === "editor";
+}
+
+export function canExportBoard(role: BoardRole | null): boolean {
+  return role === "owner" || role === "editor";
+}
+
+export function canDeleteBoard(role: BoardRole | null): boolean {
+  return role === "owner";
+}
+
+export function canViewAudit(role: BoardRole | null): boolean {
+  return role === "owner";
+}
+
+export function canViewMetrics(role: BoardRole | null): boolean {
+  return role === "owner";
 }
 
 export function canPerformOperation(

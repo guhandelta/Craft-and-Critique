@@ -9,6 +9,7 @@ import {
   signSessionToken,
   verifySessionToken,
 } from "./lib/auth";
+import { COMPATIBILITY_MATRIX } from "./lib/compatibility";
 import { canPublishPackages, SEEDED_MEMBERS } from "./lib/permissions";
 import { isShareToken } from "./lib/share";
 export { BoardRoom } from "./room";
@@ -134,6 +135,10 @@ export default {
   async fetch(request: Request, env: WorkerEnv, ctx: WorkerContext): Promise<Response> {
     const url = new URL(request.url);
 
+    if (url.pathname === "/api/compatibility" && request.method === "GET") {
+      return noStoreJson(COMPATIBILITY_MATRIX);
+    }
+
     if (url.pathname.startsWith("/api/auth/")) {
       return handleAuthRoute(request, url, env);
     }
@@ -146,6 +151,17 @@ export default {
       const token = extractAuthToken(request);
       const user = await verifySessionToken(token, secret);
       const shareParam = url.searchParams.get("share");
+      const boardParam = url.searchParams.get("board");
+
+      if (url.pathname === "/api/packages/audit") {
+        if (!user) return noStoreJson({ error: "Authentication required" }, 401);
+        const member = SEEDED_MEMBERS.find((entry) => entry.userId === user.id);
+        if (!member || !canPublishPackages(member.role)) {
+          return noStoreJson({ error: "Only owners and editors can view registry audit logs", code: "FORBIDDEN" }, 403);
+        }
+        const registry = ctx.exports.ComponentRegistry;
+        return registry.get(registry.idFromName(REGISTRY_ROOM_NAME)).fetch(request);
+      }
 
       if (request.method === "POST") {
         if (!user) return noStoreJson({ error: "Authentication required" }, 401);
@@ -156,8 +172,40 @@ export default {
             403,
           );
         }
-      } else if (!user && !isShareToken(shareParam)) {
-        return noStoreJson({ error: "Authentication required" }, 401);
+      } else if (!user) {
+        if (!isShareToken(shareParam) || !boardParam || !BOARD_ID_PATTERN.test(boardParam)) {
+          return noStoreJson({ error: "Authentication required" }, 401);
+        }
+        const verifyUrl = new URL("https://room.internal/internal/verify-share");
+        verifyUrl.searchParams.set("share", shareParam);
+        const bundleMatch = /^\/api\/packages\/([^/]+)\/([^/]+)\/bundle\.js$/.exec(url.pathname);
+        if (bundleMatch) {
+          try {
+            verifyUrl.searchParams.set("packageName", decodeURIComponent(bundleMatch[1]));
+            verifyUrl.searchParams.set("version", decodeURIComponent(bundleMatch[2]));
+          } catch {
+            return noStoreJson({ error: "Invalid package URL encoding" }, 400);
+          }
+        }
+        const room = ctx.exports.BoardRoom;
+        const verifyRes = await room.get(room.idFromName(boardParam)).fetch(new Request(verifyUrl.toString()));
+        if (!verifyRes.ok) {
+          const err = (await verifyRes.json().catch(() => ({}))) as { reason?: string; code?: string };
+          return noStoreJson(
+            { error: err.reason || "Share link cannot access this package", code: err.code || "FORBIDDEN" },
+            verifyRes.status,
+          );
+        }
+        const verifyData = (await verifyRes.json()) as { pinnedPackages?: string[] };
+        if (url.pathname === "/api/packages") {
+          const filteredUrl = new URL(url.toString());
+          filteredUrl.searchParams.set("pinnedOnly", "1");
+          filteredUrl.searchParams.set("pinned", JSON.stringify(verifyData.pinnedPackages ?? []));
+          const registry = ctx.exports.ComponentRegistry;
+          return registry
+            .get(registry.idFromName(REGISTRY_ROOM_NAME))
+            .fetch(new Request(filteredUrl.toString(), { method: "GET" }));
+        }
       }
 
       const headers = stripCraftHeaders(request.headers);
@@ -177,7 +225,19 @@ export default {
         return noStoreJson({ error: "Invalid board ID" }, 400);
       }
       const validSubpath =
-        ["", "/snapshot", "/operations", "/members", "/share-links"].includes(parsed.subpath) ||
+        [
+          "",
+          "/snapshot",
+          "/operations",
+          "/members",
+          "/share-links",
+          "/history",
+          "/restore",
+          "/export",
+          "/import",
+          "/audit",
+          "/metrics",
+        ].includes(parsed.subpath) ||
         /^\/share-links\/[a-zA-Z0-9_-]{1,80}$/.test(parsed.subpath);
       if (!validSubpath) {
         return noStoreJson({ error: "Not found" }, 404);

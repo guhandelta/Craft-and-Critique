@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import { createAuditEntry, type AuditEntry } from "./lib/audit";
 import {
   buildImmutableBundleUrl,
   computeContentIntegrity,
@@ -27,6 +28,16 @@ type PackageRow = {
   entry_source: string;
   published_by: string;
   published_at: number;
+};
+
+type AuditRow = {
+  id: string;
+  action: AuditEntry["action"];
+  actor_id: string;
+  actor_name: string;
+  target: string;
+  detail: string;
+  created_at: number;
 };
 
 function noStoreJson(data: unknown, status = 200): Response {
@@ -74,6 +85,17 @@ export class ComponentRegistry extends DurableObject<unknown> {
           PRIMARY KEY (package_name, version)
         )
       `);
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS audit_log (
+          id TEXT PRIMARY KEY,
+          action TEXT NOT NULL,
+          actor_id TEXT NOT NULL,
+          actor_name TEXT NOT NULL,
+          target TEXT NOT NULL,
+          detail TEXT NOT NULL,
+          created_at INTEGER NOT NULL
+        )
+      `);
       for (const manifest of SEEDED_MANIFESTS) {
         const existing = this.ctx.storage.sql
           .exec<{ package_name: string }>(
@@ -108,6 +130,19 @@ export class ComponentRegistry extends DurableObject<unknown> {
     });
   }
 
+  private recordAudit(entry: AuditEntry) {
+    this.ctx.storage.sql.exec(
+      "INSERT INTO audit_log (id, action, actor_id, actor_name, target, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      entry.id,
+      entry.action,
+      entry.actorId,
+      entry.actorName,
+      entry.target,
+      entry.detail,
+      entry.createdAt,
+    );
+  }
+
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
 
@@ -139,12 +174,41 @@ export class ComponentRegistry extends DurableObject<unknown> {
       });
     }
 
+    if (url.pathname === "/api/packages/audit" && request.method === "GET") {
+      const rows = this.ctx.storage.sql
+        .exec<AuditRow>("SELECT * FROM audit_log ORDER BY created_at DESC LIMIT 100")
+        .toArray();
+      const entries: AuditEntry[] = rows.map((row) => ({
+        id: row.id,
+        action: row.action,
+        actorId: row.actor_id,
+        actorName: row.actor_name,
+        target: row.target,
+        detail: row.detail,
+        createdAt: row.created_at,
+      }));
+      return noStoreJson({ entries });
+    }
+
     if (url.pathname === "/api/packages") {
       if (request.method === "GET") {
         const rows = this.ctx.storage.sql
           .exec<PackageRow>("SELECT * FROM packages ORDER BY published_at ASC, package_name ASC, version ASC")
           .toArray();
-        return noStoreJson({ packages: rows.map(rowToPackage) });
+        let packages = rows.map(rowToPackage);
+        if (url.searchParams.get("pinnedOnly") === "1") {
+          let allowed = new Set<string>();
+          try {
+            const parsed = JSON.parse(url.searchParams.get("pinned") ?? "[]") as string[];
+            if (Array.isArray(parsed)) allowed = new Set(parsed);
+          } catch {
+            allowed = new Set();
+          }
+          packages = packages.filter(
+            (pkg) => pkg.status === "approved" && allowed.has(`${pkg.packageName}@${pkg.version}`),
+          );
+        }
+        return noStoreJson({ packages });
       }
       if (request.method === "POST") {
         const contentLength = Number(request.headers.get("content-length") ?? "0");
@@ -209,6 +273,7 @@ export class ComponentRegistry extends DurableObject<unknown> {
         const bundleUrl = buildImmutableBundleUrl(candidate.packageName, candidate.version);
         const status = report.approved ? "approved" : "rejected";
         const publishedBy = request.headers.get("x-craft-user-id") || "unknown";
+        const publishedByName = request.headers.get("x-craft-user-name") || publishedBy;
         const publishedAt = Date.now();
 
         this.ctx.storage.sql.exec(
@@ -228,6 +293,20 @@ export class ComponentRegistry extends DurableObject<unknown> {
           candidate.entrySource,
           publishedBy,
           publishedAt,
+        );
+
+        const failedChecks = report.checks.filter((c) => !c.passed).map((c) => c.id);
+        this.recordAudit(
+          createAuditEntry({
+            action: report.approved ? "package.published" : "package.rejected",
+            actorId: publishedBy,
+            actorName: publishedByName,
+            target: `${candidate.packageName}@${candidate.version}`,
+            detail: report.approved
+              ? `Approved (${integrity.slice(0, 16)})`
+              : `Failed checks: ${failedChecks.join(", ")}`,
+            createdAt: publishedAt,
+          }),
         );
 
         const pkg: RegistryPackage = {

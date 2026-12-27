@@ -55,6 +55,7 @@ const validPin: Pin = {
 const validFinding: CheckFinding = {
   schemaVersion: FINDING_SCHEMA_VERSION,
   id: "f1",
+  dedupeKey: "welcome-card-1|1.0.0|360|paper|default|heading|text-contrast",
   instanceId: DEFAULT_INSTANCE_ID,
   packageName: "@craft/welcome-card",
   packageVersion: "1.0.0",
@@ -64,6 +65,10 @@ const validFinding: CheckFinding = {
   target: "heading",
   rule: "text-contrast",
   severity: "pass",
+  status: "open",
+  resolutionReason: null,
+  resolvedBy: null,
+  resolvedAt: null,
   measured: "12.00:1",
   expected: ">= 3.0:1",
   message: "Pass",
@@ -81,7 +86,7 @@ describe("token presets and initial board", () => {
     expect(isTokenPreset(123)).toBe(false);
   });
 
-  it("creates independent v3 boards", () => {
+  it("creates independent v4 boards", () => {
     const a = createInitialBoard("board-a", "ws-1");
     const b = createInitialBoard("board-b", "ws-2");
     expect(a.schemaVersion).toBe(BOARD_SCHEMA_VERSION);
@@ -159,7 +164,7 @@ describe("schema validators", () => {
 });
 
 describe("board migration", () => {
-  it("clones valid v3 boards with normalized identifiers", () => {
+  it("clones valid v4 boards with normalized identifiers", () => {
     const input = { ...initialBoard, pins: [validPin], findings: [validFinding] };
     const migrated = migrateBoard(input, "room-x", "ws-x");
     expect(migrated.id).toBe("room-x");
@@ -169,7 +174,46 @@ describe("board migration", () => {
     expect(migrated).not.toBe(input);
   });
 
-  it("migrates v2 boards to v3 including legacy tag mapping, pins, and fallbacks", () => {
+  it("migrates v3 boards to v4 including v1 finding migration", () => {
+    const v3 = {
+      schemaVersion: 3,
+      title: "v3 board",
+      instances: [initialBoard.instances[0]],
+      pins: [validPin],
+      findings: [
+        {
+          schemaVersion: 1,
+          id: "old-f",
+          instanceId: DEFAULT_INSTANCE_ID,
+          packageName: "@craft/welcome-card",
+          packageVersion: "1.0.0",
+          viewportWidth: 360,
+          theme: "paper",
+          state: "default",
+          target: "heading",
+          rule: "text-contrast",
+          severity: "pass",
+          measured: "12.00:1",
+          expected: ">= 3.0:1",
+          message: "Pass",
+          checkedAt: 100,
+        },
+        { bad: true },
+      ],
+    };
+    const migrated = migrateBoard(v3, "v3-room", "ws-3");
+    expect(migrated.schemaVersion).toBe(4);
+    expect(migrated.findings).toHaveLength(1);
+    expect(migrated.findings[0].schemaVersion).toBe(2);
+    expect(migrated.findings[0].status).toBe("open");
+
+    const emptyV3 = migrateBoard({ schemaVersion: 3, title: "", instances: [] });
+    expect(emptyV3.instances).toHaveLength(1);
+    expect(emptyV3.pins).toEqual([]);
+    expect(emptyV3.findings).toEqual([]);
+  });
+
+  it("migrates v2 boards to v4 including legacy tag mapping, pins, and fallbacks", () => {
     const v2 = {
       schemaVersion: 2,
       title: "",
@@ -228,7 +272,7 @@ describe("board migration", () => {
       ],
     };
     const migrated = migrateBoard(v2, "v2-room", "ws-2");
-    expect(migrated.schemaVersion).toBe(3);
+    expect(migrated.schemaVersion).toBe(4);
     expect(migrated.instances).toHaveLength(2);
     expect(migrated.instances[0].tagName).toBe(DEFAULT_TAG_NAME);
     expect(migrated.instances[0].bundleUrl).toBe(DEFAULT_BUNDLE_URL);

@@ -66,6 +66,8 @@ describe("registry identifiers and semver checks", () => {
 describe("manifest validation and publication checks", () => {
   it("validates component manifests", () => {
     expect(isComponentManifest(SAMPLE_VALID_PUBLISH_MANIFEST)).toBe(true);
+    expect(isComponentManifest({ ...SAMPLE_VALID_PUBLISH_MANIFEST, capabilities: ["top-layer-reviewed"] })).toBe(true);
+    expect(isComponentManifest({ ...SAMPLE_VALID_PUBLISH_MANIFEST, capabilities: [123] })).toBe(false);
     expect(isComponentManifest(null)).toBe(false);
     expect(isComponentManifest([])).toBe(false);
     expect(isComponentManifest({ ...SAMPLE_VALID_PUBLISH_MANIFEST, schemaVersion: 2 })).toBe(false);
@@ -136,5 +138,44 @@ describe("manifest validation and publication checks", () => {
     expect(runPublicationChecks({ ...SAMPLE_VALID_PUBLISH_MANIFEST, dependencies: { "solid-js": "2.x" } }).checks.find((c) => c.id === "dependencies")?.passed).toBe(true);
     expect(runPublicationChecks({ ...SAMPLE_VALID_PUBLISH_MANIFEST, dependencies: { "solid-js": "2.0.6" } }).checks.find((c) => c.id === "dependencies")?.passed).toBe(true);
     expect(runPublicationChecks({ ...SAMPLE_VALID_PUBLISH_MANIFEST, dependencies: { "solid-js": "~2.0.0" } }).checks.find((c) => c.id === "dependencies")?.passed).toBe(true);
+
+    // v1.0 reliability checks: closed Shadow Root, unreviewed top-layer, positive tabindex,
+    // outside-click without composedPath, and undeclared @property.
+    const closedShadow = runPublicationChecks({
+      ...SAMPLE_VALID_PUBLISH_MANIFEST,
+      entrySource: SAMPLE_VALID_PUBLISH_MANIFEST.entrySource + `\nthis.attachShadow({ mode: "closed" });`,
+    });
+    expect(closedShadow.checks.find((c) => c.id === "mount")?.passed).toBe(false);
+
+    const unreviewedTopLayer = runPublicationChecks({
+      ...SAMPLE_VALID_PUBLISH_MANIFEST,
+      entrySource: SAMPLE_VALID_PUBLISH_MANIFEST.entrySource + `\ndialog.showModal();`,
+    });
+    expect(unreviewedTopLayer.checks.find((c) => c.id === "overlays")?.passed).toBe(false);
+
+    const reviewedTopLayer = runPublicationChecks({
+      ...SAMPLE_VALID_PUBLISH_MANIFEST,
+      capabilities: ["top-layer-reviewed"],
+      entrySource: SAMPLE_VALID_PUBLISH_MANIFEST.entrySource + `\ndialog.showModal();`,
+    });
+    expect(reviewedTopLayer.checks.find((c) => c.id === "overlays")?.passed).toBe(true);
+
+    const focusTrap = runPublicationChecks({
+      ...SAMPLE_VALID_PUBLISH_MANIFEST,
+      entrySource: SAMPLE_VALID_PUBLISH_MANIFEST.entrySource + `\n<div tabindex="5"></div>`,
+    });
+    expect(focusTrap.checks.find((c) => c.id === "focus")?.passed).toBe(false);
+
+    const badOutsideClick = runPublicationChecks({
+      ...SAMPLE_VALID_PUBLISH_MANIFEST,
+      entrySource: SAMPLE_VALID_PUBLISH_MANIFEST.entrySource + `\nif (!this.contains(e.target)) close();`,
+    });
+    expect(badOutsideClick.checks.find((c) => c.id === "keyboard")?.passed).toBe(false);
+
+    const undeclaredAtProp = runPublicationChecks({
+      ...SAMPLE_VALID_PUBLISH_MANIFEST,
+      entrySource: SAMPLE_VALID_PUBLISH_MANIFEST.entrySource + `\n@property --preview-extra { syntax: "<color>"; }`,
+    });
+    expect(undeclaredAtProp.checks.find((c) => c.id === "fonts")?.message).toContain("--preview-extra");
   });
 });
